@@ -9,6 +9,7 @@ import {
   type VoiceSubmissionMeta,
 } from "./continuousVoiceEngine.ts";
 import type { VoiceRecorder } from "./voiceRecorder.ts";
+import type { VoicePreview } from "./voiceCheckout.ts";
 import type { SpeechLanguage, VoiceSpeaker } from "./voiceSpeech.ts";
 
 export type { AssistantReplyPayload, ChatRequestOrigin, VoiceState, VoiceSubmissionMeta };
@@ -16,6 +17,7 @@ export type { AssistantReplyPayload, ChatRequestOrigin, VoiceState, VoiceSubmiss
 export interface UseVoiceControllerOptions {
   chatBusy: boolean;
   expectingConfirmation: boolean;
+  currentVoicePreview?: VoicePreview;
   activeToolsBusy?: boolean;
   latestAssistantReply: AssistantReplyPayload | null;
   onSubmitTranscript: (text: string, meta: VoiceSubmissionMeta) => Promise<void>;
@@ -36,6 +38,7 @@ const isEditableElement = (el: Element | null): boolean => {
 export function useVoiceController({
   chatBusy,
   expectingConfirmation,
+  currentVoicePreview,
   activeToolsBusy = false,
   latestAssistantReply,
   onSubmitTranscript,
@@ -66,8 +69,8 @@ export function useVoiceController({
   );
 
   useEffect(() => {
-    engine.setExternalContext({ chatBusy, expectingConfirmation, activeToolsBusy, onSubmitTranscript });
-  }, [engine, chatBusy, expectingConfirmation, activeToolsBusy, onSubmitTranscript]);
+    engine.setExternalContext({ chatBusy, expectingConfirmation, currentVoicePreview, activeToolsBusy, onSubmitTranscript });
+  }, [engine, chatBusy, expectingConfirmation, currentVoicePreview, activeToolsBusy, onSubmitTranscript]);
 
   useEffect(() => {
     if (!chatBusy && latestAssistantReply) {

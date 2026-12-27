@@ -14,8 +14,9 @@ import {
   type VoiceSubmissionMeta,
 } from "../src/lib/continuousVoiceEngine.ts";
 import { VoiceRecorder } from "../src/lib/voiceRecorder.ts";
+import { voiceCheckoutPrompt } from "../src/lib/voiceCheckout.ts";
 import { VoiceSpeaker } from "../src/lib/voiceSpeech.ts";
-import type { Profile, VoiceTranscribeResult } from "../src/api.ts";
+import type { Preview, Profile, VoiceTranscribeResult } from "../src/api.ts";
 
 class MockUtterance {
   text: string;
@@ -211,7 +212,107 @@ describe("Hands-free transcript handoff", () => {
     return { h, engine, submit };
   }
 
-  it("uses real validation across consecutive turns, clears preview questions and holds an actual approval", async () => {
+  function orderPrompt(turn: number, big = false) {
+    const preview = {
+      restaurant: { name: "Dosa House" }, items: [{ quantity: 6, name: "Masala Dosa" }],
+      total: 2058, expires_at: new Date(Date.now() + 300_000).toISOString(),
+    } as Preview;
+    return voiceCheckoutPrompt({ type: "preview", preview, big_order_step: big, preview_turn: turn }, "conversation")!;
+  }
+
+  function checkoutSession(answer = "Yes", confidence = 1, intent: "yes" | "no" | "none" = "yes") {
+    let first = true;
+    return setup(async () => {
+      if (first) {
+        first = false;
+        return readyTranscribe("Order six dosas");
+      }
+      const res = readyTranscribe(answer, confidence);
+      res.confirm_intent = intent;
+      res.validation = validateVoiceUtterance({
+        transcript: answer, englishText: answer, language: res.language!,
+        expectingConfirmation: true, providerAffirmative: intent === "yes", providerNegative: intent === "no",
+        catalogue: { restaurants: [], dishes: [] },
+      });
+      return res;
+    });
+  }
+
+  it("accepts the screenshot's 100% Yes without a tap, with a new prompt and fresh recording for the large order", async () => {
+    const { h, engine, submit } = checkoutSession();
+    const states: string[] = [];
+    engine.subscribe(() => states.push(engine.getSnapshot().state));
+    await engine.startSession();
+    await speakUtterance(h);
+    expect(submit.mock.calls[0][1].voicePreview).toBeNull();
+    for (const turn of [1, 2]) {
+      const { text, preview } = orderPrompt(turn, turn === 2);
+      const meta = submit.mock.calls[turn - 1][1];
+      engine.setExternalContext({ chatBusy: false, expectingConfirmation: true, currentVoicePreview: preview });
+      engine.handleAssistantReply({ ...meta, id: turn, text, preview });
+      const utterance = h.utterances[turn - 1];
+      expect(utterance.text).toContain("6 Masala Dosa");
+      expect(utterance.text).toContain("2058 rupees");
+      expect(utterance.text).toContain(turn === 1 ? "Say yes to place" : "Say yes again");
+      expect(h.liveStreams()).toBe(0);
+      utterance.onend?.();
+      await vi.advanceTimersByTimeAsync(350);
+      expect(submit).toHaveBeenCalledTimes(turn);
+      await speakUtterance(h);
+      expect(submit).toHaveBeenCalledTimes(turn + 1);
+      expect(submit.mock.calls[turn][0]).toBe("Yes");
+      expect(submit.mock.calls[turn][1].voicePreview).toBe(preview);
+      expect(engine.getSnapshot().state).toBe("thinking");
+      expect(renderToStaticMarkup(<VoiceAssistantBar voice={toMockController(engine)} />)).not.toContain("Send to Genie");
+    }
+    expect(states).not.toContain("transcript_ready");
+    expect(states).not.toContain("waiting_for_clarification");
+    expect(h.maxConcurrentStreams()).toBe(1);
+    engine.dispose();
+  });
+
+  it("accepts Yes after a visible current preview when voice playback is off", async () => {
+    const { h, engine, submit } = checkoutSession("Yes", 1, "none");
+    await engine.startSession();
+    engine.setAutoSpeak(false);
+    await speakUtterance(h);
+    const prompt = orderPrompt(1);
+    engine.setExternalContext({ chatBusy: false, expectingConfirmation: true, currentVoicePreview: prompt.preview });
+    engine.handleAssistantReply({ ...submit.mock.calls[0][1], id: 1, ...prompt });
+    await vi.advanceTimersByTimeAsync(350);
+    await speakUtterance(h);
+    expect(submit).toHaveBeenCalledTimes(2);
+    expect(submit.mock.calls[1][1].voicePreview).toBe(prompt.preview);
+    expect(h.utterances).toHaveLength(0);
+    engine.dispose();
+  });
+
+  it.each(["interrupted", "cancelled", "expired", "replaced", "low confidence", "contradiction", "question", "modification", "unrelated affirmative"])(
+    "does not automatically approve an order on %s", async (scenario) => {
+      const text = scenario === "question" ? "Yes?" : scenario === "modification" ? "Yes but add fries"
+        : scenario === "unrelated affirmative" ? "Okay" : "Yes";
+      const { h, engine, submit } = checkoutSession(text, scenario === "low confidence" ? 0.8 : 1,
+        scenario === "contradiction" ? "no" : "yes");
+      await engine.startSession();
+      await speakUtterance(h);
+      const prompt = orderPrompt(1);
+      if (scenario === "expired") prompt.preview.expiresAt = Date.now() + 100;
+      const context = { chatBusy: false, expectingConfirmation: true, currentVoicePreview: prompt.preview };
+      engine.setExternalContext(context);
+      engine.handleAssistantReply({ ...submit.mock.calls[0][1], id: 1, ...prompt });
+      if (scenario === "interrupted") await engine.interruptGenie();
+      else if (scenario === "cancelled") h.utterances[0].onerror?.({ error: "canceled" });
+      else h.utterances[0].onend?.();
+      await vi.advanceTimersByTimeAsync(350);
+      if (scenario === "replaced") engine.setExternalContext({ ...context, currentVoicePreview: orderPrompt(2).preview });
+      await speakUtterance(h);
+      expect(submit).toHaveBeenCalledTimes(1);
+      expect(engine.getSnapshot().confirmationHold).toBe(true);
+      engine.dispose();
+    },
+  );
+
+  it("uses real validation across consecutive turns, clears preview questions and holds an unbound approval", async () => {
     const phrases = ["Hello", "Suggest something nice to eat", "Track my order", "What is the total?", "yes"];
     let i = 0;
     const { h, engine, submit } = setup(async () => {

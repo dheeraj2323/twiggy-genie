@@ -39,6 +39,8 @@ export interface VoiceValidationResult {
   requires_explicit_confirmation: boolean;
   /** Explicit clearance for this transcript only, when a preview was present during capture. */
   preview_non_confirmation?: true;
+  /** A transcript candidate only. Placement still requires a matching, current chat preview. */
+  spoken_yes_candidate?: true;
 }
 
 export interface CatalogueSnapshot {
@@ -161,12 +163,18 @@ export async function loadUserCityCatalogue(pool: pg.Pool, userId: string): Prom
   };
 }
 
+// A hands-free approval is deliberately narrower than the approved text grammar.
+export function isSpokenCheckoutYes(text: string): boolean {
+  return /^yes\b/i.test(text.trim()) && isClearYes(text);
+}
+
 export function validateVoiceUtterance(input: {
   transcript: string;
   englishText: string | null;
   language: LanguageAnalysis;
   expectingConfirmation: boolean;
   providerAffirmative?: boolean;
+  providerNegative?: boolean;
   catalogue: CatalogueSnapshot;
 }): VoiceValidationResult {
   const original = input.transcript.trim();
@@ -368,6 +376,9 @@ export function validateVoiceUtterance(input: {
     prompts.push(`Did you mean ${names}? Please clarify the dish before I search or add it.`);
   }
 
+  const spokenYes = holdApproval && reasons.length === 1 &&
+    input.language.reliable && input.language.provider_confidence >= 0.9 &&
+    !input.providerNegative && isSpokenCheckoutYes(original) && isClearYes(analysisText);
   return {
     status: reasons.length > 0 ? "clarify" : "ready",
     reasons,
@@ -377,6 +388,7 @@ export function validateVoiceUtterance(input: {
     ambiguous_quantity: ambiguousQuantity,
     incomplete_utterance: incomplete,
     requires_explicit_confirmation: holdApproval,
+    ...(spokenYes ? { spoken_yes_candidate: true as const } : {}),
     ...(input.expectingConfirmation && reasons.length === 0 ? { preview_non_confirmation: true as const } : {}),
   };
 }

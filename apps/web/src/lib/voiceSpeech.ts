@@ -124,7 +124,7 @@ export interface SpeechEnv {
 
 export interface SpeakCallbacks {
   onStart?: () => void;
-  onEnd?: () => void;
+  onEnd?: (completed?: boolean) => void;
   onError?: (message: string) => void;
 }
 
@@ -224,7 +224,7 @@ export class VoiceSpeaker {
       this.speaking = false;
       this.paused = false;
       if (ev.error === "canceled" || ev.error === "interrupted") {
-        callbacks.onEnd?.();
+        callbacks.onEnd?.(false);
         return;
       }
       callbacks.onError?.("Could not play spoken response in this browser.");

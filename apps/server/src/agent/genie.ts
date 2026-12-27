@@ -34,11 +34,12 @@ import {
 } from "./orderEvidence.ts";
 import { collectFacts, summaryProblems } from "./claims.ts";
 import { analyzeRestrictions, asksOpenRestaurants, detectContextIntent, isClearYes, parseCap, parseEta } from "./understand.ts";
+import { isSpokenCheckoutYes } from "../domain/voiceIntelligence.ts";
 
 export type GenieEvent =
   | { type: "conversation"; id: string }
   | { type: "tool"; name: string; args: unknown; ok: boolean; result: any; latency_ms: number }
-  | { type: "preview"; preview: any; big_order_step: boolean }
+  | { type: "preview"; preview: any; big_order_step: boolean; preview_turn: number }
   | { type: "order"; order: any }
   /** `short` is the text without the order summary, for clients that draw the summary as a card. */
   | { type: "message"; text: string; short?: string }
@@ -290,7 +291,7 @@ export function genieService(s: Services, provider: Provider) {
       };
     },
 
-    async chat(userId: string, conversationId: string | undefined, text: string, emit: (e: GenieEvent) => void) {
+    async chat(userId: string, conversationId: string | undefined, text: string, emit: (e: GenieEvent) => void, voicePreviewTurn?: number | null) {
       const id = await open(userId, conversationId);
       const leaseId = randomUUID();
       // Atomically acquire the conversation lease, advance durable turn identity, and consume any
@@ -307,6 +308,14 @@ export function genieService(s: Services, provider: Provider) {
         if (row.is_busy) throw new AppError("CONVERSATION_BUSY", "Genie is still answering your last message");
         const prev: State = row.state ?? { turn: 0, avoid: [] };
         const capturedPending = prev.pending;
+        // Bind automatic speech under the same lock as turn admission. Neither
+        // stale audio nor a delayed first yes may consume a newer preview.
+        if (voicePreviewTurn !== undefined) {
+          const mismatch = voicePreviewTurn === null
+            ? Boolean(capturedPending && isClearYes(text))
+            : !isSpokenCheckoutYes(text) || capturedPending?.turn !== voicePreviewTurn || prev.turn !== voicePreviewTurn;
+          if (mismatch) throw new AppError("VOICE_PREVIEW_MISMATCH", "That reply does not match the current order. Please review your latest order summary.");
+        }
         const nextState: State = {
           ...prev,
           turn: (prev.turn ?? 0) + 1,
@@ -868,7 +877,7 @@ export function genieService(s: Services, provider: Provider) {
         }
         const { confirmation_id: _, ...safe } = preview;
         say(`${intro ? `${intro}\n\n` : ""}${previewText(preview)}`, intro);
-        emit({ type: "preview", preview: safe, big_order_step: false });
+        emit({ type: "preview", preview: safe, big_order_step: false, preview_turn: st.turn });
       };
 
       try {
@@ -1006,7 +1015,7 @@ export function genieService(s: Services, provider: Provider) {
             }
             say(`This is a large order: ${rupees(pending.preview.total)}, which is above ${rupees(2000)}. Nothing has been placed yet. Reply "yes" once more to acknowledge the amount and place it.`);
             const { confirmation_id: _, ...safe } = pending.preview;
-            emit({ type: "preview", preview: safe, big_order_step: true });
+            emit({ type: "preview", preview: safe, big_order_step: true, preview_turn: st.turn });
           } else if (["CONFIRMATION_EXPIRED", "CONFIRMATION_CART_MISMATCH"].includes(r.result?.error?.code)) {
             const again = await call("preview_order", constrain("preview_order", {}, st));
             if (again.ok) await showPreview(again.result, r.result.error.code === "CONFIRMATION_EXPIRED" ? "That summary expired, so nothing was placed. Here is a fresh one." : "Your cart or address changed after the summary, so nothing was placed. Here is the current one.");

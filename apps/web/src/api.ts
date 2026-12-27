@@ -356,6 +356,7 @@ export interface VoiceValidationResult {
   incomplete_utterance: boolean;
   requires_explicit_confirmation: boolean;
   preview_non_confirmation?: true;
+  spoken_yes_candidate?: true;
 }
 
 export interface VoiceTranscribeResult {
@@ -633,7 +634,7 @@ export interface ConversationHistory {
 export type Event =
   | { type: "conversation"; id: string }
   | ({ type: "tool" } & ToolEvent)
-  | { type: "preview"; preview: Preview; big_order_step: boolean }
+  | { type: "preview"; preview: Preview; big_order_step: boolean; preview_turn?: number }
   | { type: "order"; order: Order }
   | { type: "message"; text: string; short?: string }
   | { type: "error"; code: string; message: string; recoverable?: boolean; can_retry?: boolean }
@@ -906,7 +907,7 @@ export async function chat(
   message: string,
   conversation_id: string | null,
   on: (e: Event) => void,
-  opts?: { request_id?: string; channel?: "web_text" | "composer_dictation" },
+  opts?: { request_id?: string; channel?: "web_text" | "composer_dictation"; voice_preview_turn?: number | null },
 ) {
   const r = await fetch("/api/chat", {
     method: "POST",
@@ -916,6 +917,7 @@ export async function chat(
       ...(conversation_id ? { conversation_id } : {}),
       ...(opts?.request_id ? { request_id: opts.request_id } : {}),
       ...(opts?.channel ? { channel: opts.channel } : {}),
+      ...(opts?.voice_preview_turn !== undefined ? { voice_preview_turn: opts.voice_preview_turn } : {}),
     }),
   });
   if (!r.ok || !r.body) return fail(r);

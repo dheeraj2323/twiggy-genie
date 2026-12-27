@@ -63,6 +63,7 @@ import {
   type VoiceSubmissionMeta,
 } from "./lib/useVoiceController.ts";
 import { useUnifiedVoice } from "./lib/useUnifiedVoice.ts";
+import { voiceCheckoutPrompt } from "./lib/voiceCheckout.ts";
 import { useVoiceDictation } from "./lib/useVoiceDictation.ts";
 import { VoiceNavigationCoordinator, type AppSection, type PromptSource } from "./lib/voiceNavigation.ts";
 
@@ -172,6 +173,8 @@ function Shop({
 
   const lastTurn = turns.at(-1);
   const expectingConfirmation = Boolean(lastTurn?.who === "genie" && lastTurn.preview && !busy);
+  const currentVoicePreview = expectingConfirmation && (section === "genie" || miniChatOpen) && lastTurn?.id === lastLiveReply?.id &&
+    lastLiveReply?.preview?.conversationId === conv ? lastLiveReply.preview : undefined;
   const activeToolsBusy = Boolean(busy && lastTurn?.who === "genie" && lastTurn.tools.length > 0 && !lastTurn.text);
   const handleConversationBound = useCallback((id: string) => {
     setConv(id);
@@ -182,6 +185,7 @@ function Shop({
     onConversationBound: handleConversationBound,
     chatBusy: busy,
     expectingConfirmation,
+    currentVoicePreview,
     activeToolsBusy,
     latestAssistantReply: lastLiveReply,
     onSubmitTranscript: useCallback((text: string, meta: VoiceSubmissionMeta) => sendRef.current(text, meta), []),
@@ -451,6 +455,11 @@ function Shop({
         ? reqMeta.requestId
         : `txt_${++textReqSeq.current}_${Date.now()}`;
     const voiceSessionId = reqMeta && reqMeta.origin === "voice" ? reqMeta.voiceSessionId : null;
+    const approval = reqMeta?.origin === "voice" ? reqMeta.voicePreview : undefined;
+    if (approval && (approval !== currentVoicePreview || voiceSessionId !== voice.voiceSessionId ||
+        !voice.sessionActive || voice.muted || approval.expiresAt <= Date.now())) {
+      throw new Error("The order preview changed. Please ask Genie to review your order again.");
+    }
 
     if (!navCoordinatorRef.current.claimRequest(requestId)) return;
     inFlightSendRef.current = true;
@@ -483,6 +492,8 @@ function Shop({
     setTurns((ts) => [...ts, { id: id - 1, who: "user", text, tools: [] }, { id, who: "genie", userQuery: text, tools: [] }]);
     const patch = (f: (t: Turn) => Turn) => setTurns((ts) => ts.map((t) => (t.id === id ? f(t) : t)));
     let replyText = "";
+    let replyConversation = conv;
+    const stream: { checkout?: ReturnType<typeof voiceCheckoutPrompt>; completed: boolean } = { completed: false };
     let hadError = false;
     try {
       await chat(
@@ -490,6 +501,7 @@ function Shop({
         conv,
         (e) => {
         if (e.type === "conversation") {
+          replyConversation = e.id;
           setConv(e.id);
           sessionStorage.setItem("conv", e.id);
         } else if (e.type === "tool") {
@@ -503,6 +515,10 @@ function Shop({
             patch((t) => ({ ...t, text: replyText }));
           }
         } else if (e.type === "preview") {
+          if (origin === "voice") {
+            stream.checkout = voiceCheckoutPrompt(e, replyConversation);
+            if (!stream.checkout) replyText = "Please review the complete order on screen and use the confirmation button.";
+          }
           patch((t) => ({ ...t, preview: e.preview, big: e.big_order_step }));
         } else if (e.type === "order") {
           patch((t) => ({ ...t, order: e.order }));
@@ -511,12 +527,14 @@ function Shop({
           hadError = true;
           patch((t) => ({ ...t, text: e.message, error: true, retryable: Boolean(e.can_retry) }));
         } else if (e.type === "done") {
+          stream.completed = true;
           if (!hadError && e.failover_used && e.failover_notice) {
             patch((t) => ({ ...t, failoverNotice: e.failover_notice }));
           }
         }
       },
-      { request_id: requestId, channel: "web_text" },
+      { request_id: requestId, channel: "web_text",
+        voice_preview_turn: approval === null ? null : approval?.turn },
       );
     } catch (e) {
       hadError = true;
@@ -526,8 +544,12 @@ function Shop({
       inFlightSendRef.current = false;
       setBusy(false);
     }
-    if (!hadError && replyText.trim()) {
-      setLastLiveReply({ id, text: replyText, origin, requestId, voiceSessionId });
+    // The chat card uses the short introduction. Speech needs the actual
+    // items, amount and question, even when that introduction is empty.
+    const checkout = stream.completed ? stream.checkout : null;
+    const speech = checkout?.text ?? replyText;
+    if (!hadError && speech.trim()) {
+      setLastLiveReply({ id, text: speech, origin, requestId, voiceSessionId, preview: checkout?.preview });
     }
     void refresh();
     box.current?.focus();

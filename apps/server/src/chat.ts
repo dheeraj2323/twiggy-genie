@@ -10,6 +10,10 @@ const input = z.strictObject({
   conversation_id: z.uuid().optional(),
   request_id: z.string().trim().min(1).max(120).optional(),
   channel: z.enum(["web_text", "composer_dictation"]).optional(),
+  // Missing for manual input. Null means automatic speech with no approved preview.
+  voice_preview_turn: z.number().int().positive().nullable().optional(),
+}).refine(v => v.voice_preview_turn == null || Boolean(v.conversation_id), {
+  message: "A spoken confirmation needs its original conversation.",
 });
 
 const endSessionBodySchema = z
@@ -37,7 +41,7 @@ export function registerChat(
   });
 
   app.post("/api/chat", limit(30), async (req, reply) => {
-    const { message, conversation_id, request_id, channel } = input.parse(req.body);
+    const { message, conversation_id, request_id, channel, voice_preview_turn } = input.parse(req.body);
     reply.hijack();
     const res = reply.raw;
     let started = false;
@@ -60,6 +64,7 @@ export function registerChat(
         requestId: request_id,
         origin: "text",
         channel: channel ?? "web_text",
+        voicePreviewTurn: voice_preview_turn,
         text: message,
         emit: send,
       });
