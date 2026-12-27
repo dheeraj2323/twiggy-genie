@@ -18,6 +18,7 @@ import {
   hindiReply, hindiSimulated, hindiTracking, hindiUnknownOrder,
 } from "./hindiVoice.ts";
 import type { SupportedVoiceLanguage } from "../domain/voiceLanguage.ts";
+import { cancellationPlan, reviewInstructions, shoppingCommand } from "./interactiveOrders.ts";
 import { relativeOrderIndex } from "./relativeOrder.ts";
 import { orderStatusScope, planStatus, statusLine } from "./orderStatus.ts";
 import { TURN_MODEL_MS, withinModelDeadline } from "./modelDeadline.ts";
@@ -49,7 +50,7 @@ export type GenieEvent =
   | { type: "conversation"; id: string }
   | { type: "tool"; name: string; args: unknown; ok: boolean; result: any; latency_ms: number }
   | { type: "preview"; preview: any; big_order_step: boolean; preview_turn: number }
-  | { type: "order"; order: any }
+  | { type: "order"; order: any; offer_cancellation?: true }
   /** `short` is the text without the order summary, for clients that draw the summary as a card. */
   | { type: "message"; text: string; short?: string }
   | { type: "error"; code: string; message: string; recoverable?: boolean; can_retry?: boolean }
@@ -196,7 +197,9 @@ Confirming
 - Never say an order has been placed unless a tool result shows it.`;
 }
 
-export function genieService(s: Services, provider: Provider) {
+// Interactive clients can resolve routine commands locally. Provider evaluation
+// still exercises the model's own tool choices against the same safeguards.
+export function genieService(s: Services, provider: Provider, { interactive = false } = {}) {
   async function open(userId: string, id?: string) {
     if (!id) return (await s.pool.query("insert into conversations(user_id,state) values ($1,$2) returning id", [userId, JSON.stringify({ turn: 0, avoid: [] })])).rows[0].id as string;
     if (!(await s.pool.query("select 1 from conversations where id=$1 and user_id=$2", [id, userId])).rowCount) throw notFound("Conversation");
@@ -470,11 +473,11 @@ export function genieService(s: Services, provider: Provider) {
         return out;
       };
 
-      const emitOrderOnce = (order: VerifiedOrderView) => {
+      const emitOrderOnce = (order: VerifiedOrderView, offer = false) => {
         const sig = `${order.order_id}:${order.status}`;
         if (emittedOrderSnapshots.has(sig)) return;
         emittedOrderSnapshots.add(sig);
-        emit({ type: "order", order });
+        emit({ type: "order", order, ...(offer && order.can_cancel ? { offer_cancellation: true } : {}) });
       };
 
       const recordToolAudit = async (
@@ -1118,8 +1121,17 @@ export function genieService(s: Services, provider: Provider) {
           return;
         }
 
-        if (scope && !st.unverifiedPlacement) {
-          const plan = planStatus(scope, await s.orders.statusTargets(userId), MAX_TOOL_CALLS, hi);
+        const cancellation = interactive && !st.unverifiedPlacement
+          ? await cancellationPlan(s.orders, userId, text, customerIntent, hi, MAX_TOOL_CALLS) : null;
+        if (cancellation?.kind === "answer") {
+          if (await ownsLease()) say(cancellation.text);
+          else abortLeaseLost("Your conversation moved on before I could finish replying.");
+          return;
+        }
+        const reviewing = cancellation?.kind === "review";
+        if ((reviewing || scope) && !st.unverifiedPlacement) {
+          const plan = reviewing ? { targets: cancellation.targets, intro: "" }
+            : planStatus(scope!, await s.orders.statusTargets(userId), MAX_TOOL_CALLS, hi, interactive);
           if (!(await ownsLease())) {
             abortLeaseLost("Your conversation moved on before I could check your orders.");
             return;
@@ -1149,8 +1161,9 @@ export function genieService(s: Services, provider: Provider) {
               return;
             }
             if (verified.some(o => typeof o.minutes_remaining === "number")) lines.push(hi ? hindiSimulated : "Tracking times are simulated.");
+            if (reviewing) lines[0] = reviewInstructions(verified, hi);
             say(lines.join("\n"));
-            for (const order of verified) emitOrderOnce(order);
+            for (const order of verified) emitOrderOnce(order, reviewing);
             return;
           }
         }
@@ -1572,12 +1585,24 @@ export function genieService(s: Services, provider: Provider) {
           }
         };
 
+        // Feed a single deterministic proposal through the normal lease, intent,
+        // tool, receipt and evidence checks. Never call the model to do it again.
+        const direct = cancellation?.kind === "propose"
+          ? { name: "cancel_order", args: { order_id: cancellation.orderId } }
+          : interactive && !st.unverifiedPlacement && customerIntent.cancelIntent === "none"
+            ? await shoppingCommand(text, vocab) : null;
+        let proposed = false;
         const modelDeadline = performance.now() + TURN_MODEL_MS;
         for (;;) {
           const canCall = calls + repeats < MAX_TOOL_CALLS, offered = repeats < MAX_REPEATS ? modelTools : modelTools.filter((t) => t.name !== "search_restaurants");
           let reply: Reply;
           try {
-            reply = await withinModelDeadline(modelDeadline - performance.now(), (signal) => provider.generate({
+            if (direct || (interactive && preview && !mutationState.uncertain && customerIntent.cancelIntent === "none")) {
+              // A successful preview is already complete. Render the validated
+              // summary now, without waiting for a generated introduction.
+              reply = { text: "", toolCalls: !direct || proposed ? [] : [{ id: randomUUID(), ...direct }], usage: { input: 0, output: 0 } };
+              proposed = true;
+            } else reply = await withinModelDeadline(modelDeadline - performance.now(), (signal) => provider.generate({
               signal,
               system: canCall ? system : `${system}\n\nYou have used all tool calls for this turn. Answer now with what you know.`,
               messages: [...recent, ...added, ...fixes],
@@ -1587,8 +1612,21 @@ export function genieService(s: Services, provider: Provider) {
           } catch (err) {
             const canRead = customerIntent.readPolicy === "explicit_ids" || customerIntent.readPolicy === "unverified_or_latest";
             if (!(err instanceof AppError) || !["LLM_UNAVAILABLE", "LLM_RATE_LIMITED", "LLM_QUOTA_EXHAUSTED"].includes(err.code) ||
-                mutationState.uncertain || mutatingToolExecuted || customerIntent.cancelIntent !== "none" ||
-                !(canRead || lastSearch || lastMenu || lastCart || openList)) throw err;
+                mutationState.uncertain || mutatingToolExecuted) throw err;
+            if (interactive && customerIntent.cancelIntent !== "none" && !canRead && !orderLedger.snapshot().observations.length) {
+              if (!(await ownsLease())) return abortLeaseLost("Your conversation moved on before I could finish replying.");
+              say(hi ? "कोई ऑर्डर रद्द नहीं हुआ। अपनी सूची में सही ऑर्डर चुनें।"
+                : "No order was cancelled. To cancel a Placed or Accepted order, choose Cancel order in Order Tracking or send “Cancel order” followed by the full order ID.");
+              return;
+            }
+            if (!canRead && !lastSearch && !lastMenu && !lastCart && !openList && customerIntent.cancelIntent === "none") {
+              if (!interactive || calls || st.unverifiedPlacement) throw err;
+              if (!(await ownsLease())) return abortLeaseLost("Your conversation moved on before I could finish replying.");
+              say(hi ? "अभी मैं इस अनुरोध का जवाब नहीं दे पा रहा हूँ। आप रेस्तराँ की सूची देख सकते हैं, अपनी टोकरी खोल सकते हैं या ऑर्डर की स्थिति पूछ सकते हैं।"
+                : "I couldn't finish that request right now. You can still open Explore Restaurants, or ask me “Show my cart” or “Where is my order?”");
+              return;
+            }
+            if (!interactive && customerIntent.cancelIntent !== "none") throw err;
             // Reuse this turn's grounded results and the existing publication gate. No replay.
             reply = { text: "", toolCalls: [], usage: { input: 0, output: 0 } };
           }
@@ -1723,6 +1761,13 @@ export function genieService(s: Services, provider: Provider) {
                 cart: lastCart, menu: lastMenu, search: lastSearch,
                 errorCode: lastErrorCode, unresolved: recorded.allergy_unresolved, uncertain: !!mutationState.uncertain,
               }));
+            }
+            else if (direct?.name === "preview_order" && !out) {
+              say(mutationState.uncertain ? "I couldn't verify the preview. Please check your cart before trying again."
+                : lastErrorCode === "CART_EMPTY" ? "Your cart is empty. Add a dish before checking out."
+                : recorded.allergy_unresolved ? "Please clarify which allergens you need to avoid before checkout."
+                : untrackedDeclared.length ? "I can't verify all your allergens in this menu. Checkout is blocked."
+                : "I couldn't prepare a preview. Please check the cart and its warnings before continuing.");
             }
             else say(out || "Sorry, I didn't manage to put an answer together. Could you rephrase that?");
             return;
@@ -1972,8 +2017,8 @@ export function genieService(s: Services, provider: Provider) {
               if (key && r.ok) searched.add(key);
             }
 
+            lastErrorCode = r!.ok ? undefined : r!.result?.error?.code;
             if (hi) {
-              lastErrorCode = r!.ok ? undefined : r!.result?.error?.code;
               if (r!.ok) {
                 // Use the most recent result when the user asks for a menu after viewing the cart.
                 if (t.name === "add_to_cart") lastCart = r!.result;

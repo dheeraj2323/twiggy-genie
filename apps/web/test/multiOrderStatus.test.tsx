@@ -3,7 +3,7 @@ import { expect, it, vi } from "vitest";
 import type { Order, ToolEvent } from "../src/api.ts";
 import { OrderTracker } from "../src/components/OrderTracker.tsx";
 import type { ChatTurn } from "../src/lib/chatTypes.ts";
-import { restoredTrackingCards, sidebarOrders, upsertOrder, withOrder } from "../src/lib/orderLifecycle.ts";
+import { cancellationCommand, restoredTrackingCards, sidebarOrders, upsertOrder, withOrder } from "../src/lib/orderLifecycle.ts";
 import { formatSpokenText } from "../src/lib/voiceSpeech.ts";
 
 const a: Order = {
@@ -58,4 +58,15 @@ it("speaks both statuses and ETAs without reading the IDs aloud", () => {
   expect(spoken).toMatch(/Order 1.*accepted.*17 minutes.*Order 2.*placed.*23 minutes/);
   expect(spoken).not.toContain(a.order_id);
   expect(spoken).not.toContain(b.order_id);
+});
+
+it("offers a new exact-ID command only for the selected current cancellable card", () => {
+  const turn = withOrder(withOrder({ id: 2, who: "genie", tools: [] }, a, true), b, true);
+  expect(cancellationCommand(turn, a, [b, a], true)).toBe("Cancel order " + a.order_id);
+  expect(cancellationCommand(turn, b, [b, a], true)).toBe("Cancel order " + b.order_id);
+  expect(cancellationCommand(turn, b, [a, done], true)).toBeNull();
+  expect(cancellationCommand(turn, b, [a, b], false)).toBeNull();
+  expect(cancellationCommand({ ...turn, error: true }, b, [b], true)).toBeNull();
+  expect(cancellationCommand(withOrder(turn, b), b, [b], true)).toBeNull();
+  expect(cancellationCommand({ ...turn, cancelChoices: undefined }, a, [a], true)).toBeNull();
 });

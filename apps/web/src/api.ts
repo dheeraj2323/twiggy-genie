@@ -635,7 +635,7 @@ export type Event =
   | { type: "conversation"; id: string }
   | ({ type: "tool" } & ToolEvent)
   | { type: "preview"; preview: Preview; big_order_step: boolean; preview_turn?: number }
-  | { type: "order"; order: Order }
+  | { type: "order"; order: Order; offer_cancellation?: true }
   | { type: "message"; text: string; short?: string }
   | { type: "error"; code: string; message: string; recoverable?: boolean; can_retry?: boolean }
   | { type: "done"; provider?: string; model?: string; failover_used?: boolean; failover_notice?: string };

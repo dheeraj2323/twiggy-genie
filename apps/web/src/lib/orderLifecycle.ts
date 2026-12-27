@@ -28,9 +28,20 @@ export function upsertOrder(orders: Order[], next: Order): Order[] {
   return index < 0 ? [...orders, next] : orders.map((o, i) => i === index ? next : o);
 }
 
-export function withOrder(turn: ChatTurn, order: Order): ChatTurn {
+export function withOrder(turn: ChatTurn, order: Order, offerCancellation = false): ChatTurn {
   const current = turn.orders ?? (turn.order ? [turn.order] : []);
-  return { ...turn, order, orders: upsertOrder(current, order) };
+  const choices = (turn.cancelChoices ?? []).filter(id => id !== order.order_id);
+  if (offerCancellation && order.can_cancel) choices.push(order.order_id);
+  return { ...turn, order, orders: upsertOrder(current, order), cancelChoices: choices };
+}
+
+// Only the current complete response can offer an action. A newer tracking
+// update can withdraw it. Server-side authorization is repeated on every click.
+export function cancellationCommand(turn: ChatTurn, card: Order, latest: Order[], active: boolean) {
+  if (!active || turn.error || !turn.cancelChoices?.includes(card.order_id)) return null;
+  const order = latest.find(o => o.order_id === card.order_id);
+  if (!order?.can_cancel || !card.can_cancel || !["placed", "confirmed"].includes(order.status)) return null;
+  return "Cancel order " + card.order_id;
 }
 
 export function sidebarOrders(orders: Order[]): Order[] {

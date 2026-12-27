@@ -30,7 +30,7 @@ export async function buildStaging(env, pool, logger = true) {
   await seed(pool);
   const health = new ProviderHealthManager({ defaultCooldownMs: cfg.AI_PROVIDER_COOLDOWN_MS });
   const s = createServices(pool, systemClock, cfg, { providerHealth: health });
-  const genie = genieService(s, makeProvider(cfg, { health }));
+  const genie = genieService(s, makeProvider(cfg, { health }), { interactive: true });
   const gateway = createConversationGateway(genie);
   const liveVoice = createOpenAILiveService(s, gateway);
   const app = await buildApp(s, {

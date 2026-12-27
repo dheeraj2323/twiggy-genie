@@ -33,9 +33,10 @@ export function planStatus(
   { recent, active }: { recent: string[]; active: string[] },
   limit: number,
   hindi = false,
+  includeSingle = false,
 ): { targets: string[]; intro: string } | null {
   // Keep the existing single-order workflow including unsupported-claim checks.
-  if (!hindi && scope === "general" && recent.length < 2) return null;
+  if (!hindi && !includeSingle && scope === "general" && recent.length < 2) return null;
   if (scope === "both" && active.length > 2) {
     return { targets: [], intro: hindi ? "आपके " + active.length + " ऑर्डर चल रहे हैं। आप किन दो की स्थिति जानना चाहेंगे?" : "You have " + active.length + " active orders. Which two should I check? You can also ask for all active orders." };
   }

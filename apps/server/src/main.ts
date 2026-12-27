@@ -29,7 +29,7 @@ validateOpenAILiveConfig(cfg);
 await migrate(pool); await seed(pool);
 const providerHealth = new ProviderHealthManager({ defaultCooldownMs: cfg.AI_PROVIDER_COOLDOWN_MS });
 const s = createServices(pool, cfg.TEST_CLOCK_START ? offsetClock(cfg.TEST_CLOCK_START) : systemClock, cfg, { providerHealth });
-const provider = makeProvider(cfg, { health: providerHealth }), genie = genieService(s, provider);
+const provider = makeProvider(cfg, { health: providerHealth }), genie = genieService(s, provider, { interactive: true });
 const gateway = createConversationGateway(genie);
 const liveVoice = createOpenAILiveService(s, gateway);
 const app = await buildApp(s, {

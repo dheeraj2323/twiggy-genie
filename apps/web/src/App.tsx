@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from "react";
-import { isActiveOrder, orderStageLabel, restoredTrackingCards, sidebarOrders, upsertOrder, withOrder } from "./lib/orderLifecycle.ts";
+import { cancellationCommand, isActiveOrder, orderStageLabel, restoredTrackingCards, sidebarOrders, upsertOrder, withOrder } from "./lib/orderLifecycle.ts";
 import {
   activateDietProfile,
   addCartItem,
@@ -418,7 +418,7 @@ function Shop({
         } else if (ev.type === "preview") {
           patchLive((t) => ({ ...t, preview: ev.preview, big: ev.big_order_step }));
         } else if (ev.type === "order") {
-          patchLive((t) => withOrder(t, ev.order));
+          patchLive((t) => withOrder(t, ev.order, ev.offer_cancellation));
           updateOrder(ev.order);
         } else if (ev.type === "error") {
           patchLive((t) => ({ ...t, text: ev.message, error: true, retryable: Boolean(ev.can_retry) }));
@@ -533,7 +533,7 @@ function Shop({
           patch((t) => ({ ...t, preview: e.preview, big: e.big_order_step }));
         } else if (e.type === "order") {
           if (!fullReply) fullReply = "See the order details below.";
-          patch((t) => withOrder(t, e.order));
+          patch((t) => withOrder(t, e.order, e.offer_cancellation));
           updateOrder(e.order);
         } else if (e.type === "error") {
           hadError = true;
@@ -1068,7 +1068,10 @@ function Shop({
                         />
                       )}
 
-                      {(t.orders ?? (t.order ? [t.order] : [])).map(o => <ChatOrderCard key={o.order_id} o={o} />)}
+                      {(t.orders ?? (t.order ? [t.order] : [])).map(o => {
+                        const command = cancellationCommand(t, o, orders, isCurrent && !busy);
+                        return <ChatOrderCard key={o.order_id} o={o} onCancel={command ? () => void send(command) : undefined} />;
+                      })}
                     </div>
                   )}
                 </article>
@@ -1422,7 +1425,7 @@ function ChatPreviewCard({
   );
 }
 
-function ChatOrderCard({ o }: { o: Order }) {
+function ChatOrderCard({ o, onCancel }: { o: Order; onCancel?: () => void }) {
   const pillCls = o.status === "cancelled" ? "bad" : o.status === "delivered" ? "ok" : "info";
   return (
     <section className="chat-order-card" aria-label="Order status summary">
@@ -1445,6 +1448,12 @@ function ChatOrderCard({ o }: { o: Order }) {
           ? ` · About ${o.minutes_remaining} min remaining (simulated tracking)`
           : ""}
       </p>
+      {onCancel && (
+        <button type="button" className="btn-danger sm" onClick={onCancel}
+          aria-label={`Cancel order ${o.order_id.slice(0, 8)} from ${o.restaurant.name}`}>
+          Cancel order
+        </button>
+      )}
       {o.history.length > 0 && (
         <ol className="chat-order-timeline" aria-label="Order status timeline">
           {o.history.map((h) => (
