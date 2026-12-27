@@ -116,7 +116,7 @@ export function useVoiceController({
     startRecording: useCallback(() => engine.startRecording(), [engine]),
     stopRecording: useCallback(() => engine.stopRecording(), [engine]),
     cancelVoice: useCallback(() => engine.cancelVoice(), [engine]),
-    stopSpeaking: useCallback(() => engine.stopSpeaking(), [engine]),
+    stopSpeaking: useCallback((action?: "cancel-order") => engine.stopSpeaking(action), [engine]),
     speakText: useCallback((t: string) => engine.speakText(t), [engine]),
     submitTranscript: useCallback((override?: string) => engine.submitTranscript(override), [engine]),
     useEnglishInterpretation: useCallback(() => engine.useEnglishInterpretation(), [engine]),

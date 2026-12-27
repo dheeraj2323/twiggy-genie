@@ -164,6 +164,7 @@ export class ContinuousVoiceEngine {
   private abortController: AbortController | null = null;
   private elapsedTimer: ReturnType<typeof setInterval> | null = null;
   private relistenTimer: ReturnType<typeof setTimeout> | null = null;
+  private resumeAfterCard: number | null = null;
   private recoveryTimer: ReturnType<typeof setTimeout> | null = null;
   private transcribeTimeoutTimer: ReturnType<typeof setTimeout> | null = null;
   private inactivityTimer: ReturnType<typeof setTimeout> | null = null;
@@ -280,6 +281,7 @@ export class ContinuousVoiceEngine {
   }
 
   private clearRelistenTimer(): void {
+    this.resumeAfterCard = null;
     if (this.relistenTimer !== null) {
       clearTimeout(this.relistenTimer);
       this.relistenTimer = null;
@@ -417,6 +419,13 @@ export class ContinuousVoiceEngine {
     if (this.snap.retryPending && (ctx.chatBusy || ctx.expectingConfirmation)) this.clearRelistenTimer();
     this.activeToolsBusy = Boolean(ctx.activeToolsBusy);
     if (ctx.onSubmitTranscript) this.onSubmitTranscript = ctx.onSubmitTranscript;
+
+    if (!ctx.chatBusy && this.resumeAfterCard === this.sessionSeq) {
+      this.resumeAfterCard = null;
+      if (this.snap.sessionActive && !this.snap.muted && this.snap.state === "idle") {
+        this.scheduleRelisten(this.sessionSeq);
+      }
+    }
 
     if (ctx.chatBusy && this.activeToolsBusy && this.snap.state === "thinking") {
       this.update({ state: "processing_tools" });
@@ -1151,13 +1160,25 @@ export class ContinuousVoiceEngine {
     }
   }
 
-  stopSpeaking(): void {
+  stopSpeaking(action?: "cancel-order"): void {
+    // The manual card response stays silent, so it has no speech-end callback
+    // to restart the microphone. Preserve only an existing voice reply cycle.
+    const resume = action === "cancel-order" && this.snap.sessionActive && !this.snap.muted &&
+      (this.snap.state === "speaking" ||
+        (this.snap.state === "idle" && this.relistenTimer !== null && this.armInactivityOnNextListen));
     if (this.speakingRequestId) this.interruptedRequestIds.add(this.speakingRequestId);
     this.speakingRequestId = null;
     this.clearRelistenTimer();
     this.speaker.stop();
     if (this.snap.state === "speaking") {
       this.update({ state: "idle" });
+    }
+    if (resume) {
+      this.activeVoiceRequestId = null;
+      this.presentedPreview = undefined;
+      this.armInactivityOnNextListen = true;
+      this.update({ activeVoiceRequestId: null });
+      this.scheduleRelisten(this.sessionSeq, true);
     }
   }
 
@@ -1296,12 +1317,16 @@ export class ContinuousVoiceEngine {
     }
   }
 
-  private scheduleRelisten(mySeq: number): void {
+  private scheduleRelisten(mySeq: number, afterCard = false): void {
     this.clearRelistenTimer();
     const go = () => {
       this.relistenTimer = null;
       if (mySeq !== this.sessionSeq) return;
-      if (!this.snap.sessionActive || this.snap.muted || this.chatBusy) return;
+      if (!this.snap.sessionActive || this.snap.muted) return;
+      if (this.chatBusy) {
+        if (afterCard && this.snap.state === "idle") this.resumeAfterCard = mySeq;
+        return;
+      }
       if (this.speaker.isSpeaking()) return;
       void this.beginListeningCycle(mySeq, true);
     };

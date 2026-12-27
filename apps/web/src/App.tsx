@@ -78,6 +78,7 @@ function extractInviteFromLocation(): string | null {
 }
 
 type Turn = ChatTurn;
+type SendMeta = { origin: "text"; source?: PromptSource; action?: "cancel-order" } | VoiceSubmissionMeta;
 
 export function App() {
   const [profile, setProfile] = useState<Profile | null | undefined>(undefined);
@@ -171,7 +172,7 @@ function Shop({
   const draftVersionRef = useRef(0);
   const end = useRef<HTMLDivElement>(null);
   const box = useRef<HTMLTextAreaElement>(null);
-  const sendRef = useRef<(text: string, meta?: { origin: "text"; source?: PromptSource } | VoiceSubmissionMeta) => Promise<void>>(async () => {});
+  const sendRef = useRef<(text: string, meta?: SendMeta) => Promise<void>>(async () => {});
 
   const lastTurn = turns.at(-1);
   const expectingConfirmation = Boolean(lastTurn?.who === "genie" && lastTurn.preview && !lastTurn.error && !busy);
@@ -449,7 +450,7 @@ function Shop({
     setTimeout(() => setCartFeedback((prev) => (prev === message ? "" : prev)), 3000);
   }
 
-  async function send(text: string, reqMeta?: { origin: "text"; source?: PromptSource } | VoiceSubmissionMeta) {
+  async function send(text: string, reqMeta?: SendMeta) {
     text = text.trim();
     if (!text || busy || inFlightSendRef.current) return;
     const origin: ChatRequestOrigin = reqMeta?.origin ?? "text";
@@ -486,7 +487,7 @@ function Shop({
     }
 
     if (origin === "text") {
-      voice.stopSpeaking();
+      voice.stopSpeaking(reqMeta?.origin === "text" ? reqMeta.action : undefined);
       composerDictation.cancel();
     }
     setBusy(true);
@@ -1070,7 +1071,7 @@ function Shop({
 
                       {(t.orders ?? (t.order ? [t.order] : [])).map(o => {
                         const command = cancellationCommand(t, o, orders, isCurrent && !busy);
-                        return <ChatOrderCard key={o.order_id} o={o} onCancel={command ? () => void send(command) : undefined} />;
+                        return <ChatOrderCard key={o.order_id} o={o} onCancel={command ? () => void send(command, { origin: "text", action: "cancel-order" }) : undefined} />;
                       })}
                     </div>
                   )}

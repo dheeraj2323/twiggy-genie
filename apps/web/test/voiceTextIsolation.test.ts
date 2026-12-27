@@ -583,3 +583,80 @@ describe("Voice and Text Conversation Isolation (12 Mandatory Cases)", () => {
     engine.dispose();
   });
 });
+
+describe("Cancelling from a voice order card", () => {
+  async function replayCard() {
+    vi.useFakeTimers();
+    const h = makeHarness();
+    let meta!: VoiceSubmissionMeta;
+    const engine = new ContinuousVoiceEngine({
+      recorder: h.recorder, speaker: h.speaker, relistenDelayMs: 250,
+      transcribeFn: vi.fn(async () => makeReadyTranscribe("Please cancel biryani from Tiffin Express 76")),
+      onSubmitTranscript: async (_, m) => { meta = m; },
+    });
+    await engine.startSession();
+    h.setAmp(0.3);
+    await vi.advanceTimersByTimeAsync(250);
+    h.setAmp(0);
+    await vi.advanceTimersByTimeAsync(1600);
+    engine.handleAssistantReply({
+      id: 37, text: "Review the order and choose Cancel order.", origin: "voice",
+      requestId: meta.requestId, voiceSessionId: meta.voiceSessionId,
+    });
+    expect(engine.getSnapshot().state).toBe("speaking");
+    return { engine, h };
+  }
+
+  for (const when of ["during speech", "immediately after speech", "already listening"]) {
+    it("resumes once with a silent result when tapped " + when, async () => {
+      const { engine, h } = await replayCard();
+      if (when !== "during speech") h.utterances[0].onend?.();
+      if (when === "already listening") await vi.advanceTimersByTimeAsync(310);
+      engine.stopSpeaking("cancel-order");
+      engine.setExternalContext({ chatBusy: true, expectingConfirmation: false });
+      await vi.advanceTimersByTimeAsync(450);
+      if (when !== "already listening") expect(h.anyTrackLive()).toBe(false);
+      engine.setExternalContext({ chatBusy: false, expectingConfirmation: false });
+      engine.handleAssistantReply({ id: 39, text: "Cancelled", origin: "text", requestId: "txt39", voiceSessionId: null });
+      h.utterances[0].onend?.(); // Late playback event must not reopen the microphone twice.
+      await vi.advanceTimersByTimeAsync(500);
+      expect(engine.getSnapshot().state).toBe("listening");
+      expect(h.anyTrackLive()).toBe(true);
+      expect(h.synth.speak).toHaveBeenCalledTimes(1);
+      expect(engine.getSnapshot().inactivityRemainingSec).toBeGreaterThan(0);
+      await vi.advanceTimersByTimeAsync(21_000);
+      expect(h.anyTrackLive()).toBe(false);
+      engine.dispose();
+    });
+  }
+
+  for (const stop of ["mute", "end"]) {
+    it("never restarts listening after " + stop + " during cancellation", async () => {
+      const { engine, h } = await replayCard();
+      h.utterances[0].onend?.();
+      engine.stopSpeaking("cancel-order");
+      engine.setExternalContext({ chatBusy: true, expectingConfirmation: false });
+      await vi.advanceTimersByTimeAsync(400);
+      if (stop === "mute") await engine.toggleMute();
+      else engine.endSession();
+      engine.setExternalContext({ chatBusy: false, expectingConfirmation: false });
+      await vi.advanceTimersByTimeAsync(700);
+      expect(h.anyTrackLive()).toBe(false);
+      expect(h.synth.speak).toHaveBeenCalledTimes(1);
+      engine.dispose();
+    });
+  }
+
+  it("does not start a voice session for an ordinary order card", async () => {
+    vi.useFakeTimers();
+    const h = makeHarness();
+    const engine = new ContinuousVoiceEngine({ recorder: h.recorder, speaker: h.speaker, onSubmitTranscript: async () => {} });
+    engine.stopSpeaking("cancel-order");
+    engine.setExternalContext({ chatBusy: true, expectingConfirmation: false });
+    engine.setExternalContext({ chatBusy: false, expectingConfirmation: false });
+    await vi.advanceTimersByTimeAsync(700);
+    expect(h.anyTrackLive()).toBe(false);
+    expect(engine.getSnapshot().sessionActive).toBe(false);
+    engine.dispose();
+  });
+});
