@@ -1,4 +1,4 @@
-// Render staging only. The approved local main.ts and buildApp are unchanged.
+// Private by default. Only an explicit process argument enables the public competition demo.
 import { existsSync } from "node:fs";
 import path from "node:path";
 import fastifyStatic from "@fastify/static";
@@ -17,11 +17,14 @@ import { seed } from "../apps/server/src/seed.ts";
 import { createServices } from "../apps/server/src/services.ts";
 import { stagingAccess } from "./access.mjs";
 
-export async function buildStaging(env, pool, logger = true) {
+export async function buildStaging(env, pool, logger = true, { publicDemo = false } = {}) {
   const origin = env.RENDER_EXTERNAL_URL;
-  const gate = stagingAccess(origin, env.STAGING_ACCESS_KEY);
+  if (!/^https:\/\/[a-z0-9-]+\.onrender\.com$/.test(origin)) {
+    throw new Error("An exact HTTPS Render service origin is required");
+  }
+  const gate = publicDemo ? null : stagingAccess(origin, env.STAGING_ACCESS_KEY);
   const cfg = readConfig({ ...env, NODE_ENV: "production", WEB_ORIGIN: origin, MCP_ALLOWED_ORIGINS: origin,
-    HOST: "0.0.0.0", EVAL_TOKEN_ENABLED: "false", RATE_LIMITS: "on" });
+    HOST: "0.0.0.0", EVAL_TOKEN_ENABLED: publicDemo ? "true" : "false", RATE_LIMITS: "on" });
   const web = path.join(ROOT, "apps/web/dist");
   if (!existsSync(path.join(web, "index.html"))) throw new Error("Web build required");
   validateProviderChainConfig(cfg);
@@ -36,7 +39,17 @@ export async function buildStaging(env, pool, logger = true) {
   const app = await buildApp(s, {
     logger,
     extend: async (a, requireUser) => {
-      gate(a);
+      if (gate) gate(a);
+      else {
+        // The public web shell and evaluator share the normal per-user app.
+        // Preserve the response policy without installing any staging sessions.
+        a.addHook("onRequest", async (req, reply) => {
+          reply.header("cache-control", "private, no-store").header("x-robots-tag", "noindex, nofollow");
+          if (req.raw.url !== "/healthz" && req.headers.host !== new URL(origin).host) {
+            return reply.code(403).send();
+          }
+        });
+      }
       registerMcp(a, s);
       registerChat(a, requireUser, genie, true, { gateway, liveVoice });
       await a.register(fastifyStatic, { root: web, cacheControl: false });
@@ -45,6 +58,20 @@ export async function buildStaging(env, pool, logger = true) {
   });
   app.addHook("preClose", async () => { liveVoice.closeAll(); });
   await app.ready();
+  if (publicDemo) {
+    // Check the reviewer entry point and both authentication boundaries.
+    // Use no credentials and create no accounts during startup.
+    const headers = { host: new URL(origin).host };
+    const home = await app.inject({ url: "/", headers });
+    const privateProfile = await app.inject({ url: "/api/profile", headers });
+    const mcp = await app.inject({ url: "/mcp", method: "POST", headers, payload: {} });
+    if (home.statusCode !== 200 || !home.body.includes("/assets/") ||
+        privateProfile.statusCode !== 401 || privateProfile.json().error.code !== "UNAUTHENTICATED" ||
+        mcp.statusCode !== 401 || !mcp.headers["www-authenticate"] || !cfg.EVAL_TOKEN_ENABLED) {
+      throw new Error("Reviewer access or application authentication failed");
+    }
+    return { app, cfg };
+  }
   // Verify the root hook covers both pre-existing REST and newly registered routes before binding.
   for (const url of ["/index.html", "/api/profile", "/api/voice/config", "/mcp"]) {
     const res = await app.inject({ url, headers: { host: new URL(origin).host } });
@@ -76,7 +103,8 @@ async function main() {
   }
   const pool = makePool(env.DATABASE_URL);
   try {
-    const { app, cfg } = await buildStaging(env, pool);
+    const publicDemo = process.argv.length === 3 && process.argv[2] === "--public-demo";
+    const { app, cfg } = await buildStaging(env, pool, true, { publicDemo });
     await app.listen({ port: cfg.PORT, host: cfg.HOST });
     const shutdown = async () => { await app.close(); await pool.end(); };
     for (const signal of ["SIGINT", "SIGTERM"]) process.once(signal, shutdown);

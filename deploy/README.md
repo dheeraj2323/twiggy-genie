@@ -1,21 +1,34 @@
-# Twiggy Genie private staging
+# Running Twiggy Genie on Render
 
-Use the root Render Blueprint on the reviewed main branch. Select new resources only, confirm both free plans, and leave automatic synchronization and automatic deployments off. The single Node service serves the React build and the existing API together. The new PostgreSQL instance accepts internal connections only. Never point it at a development or production database. The staging entry runs the approved migrations and idempotent catalog seed on startup.
+One Node service serves the React app, REST endpoints, SSE chat and MCP. Both modes run the same application, migrations and idempotent catalogue seed against a dedicated internal PostgreSQL database. The free service in Singapore uses a manual deploy from the main branch. Use synthetic details and keep secrets in Render settings.
 
-## Access and settings
+## Choose a startup mode
 
-Supply two secret settings during the initial sync. Use a unique, password-manager-generated 256-bit random value for STAGING_ACCESS_KEY and a server-side Gemini key for GEMINI_API_KEY. Never place either in a URL or Git. The dashboard's Environment page is the source of truth for these settings. Rotate the staging key and deploy to invalidate all staging sessions.
+| Start command | Browser access | Evaluator |
+| --- | --- | --- |
+| `node deploy/start.mjs --public-demo` | Public app with normal guest or account login | Fresh profiles through `POST /api/eval/token`, one bearer token per user |
+| `node deploy/start.mjs` | Staging password before the app | Disabled, including after staging login |
 
-Open the service's canonical HTTPS address, sign in with the staging key, then use the normal app login or guest flow. The staging cookie lasts eight hours. Sign out of the app and then use /__staging to clear the separate staging cookie. Reopen a group link after signing in. Remote MCP clients need a staging cookie and their own bearer token. The public /healthz endpoint tests the database. It does not check AI quota or voice connectivity.
+The submitted demo uses the first command. The root Blueprint defaults to private staging for new deployments. Set the public demo command explicitly on the web service when publishing a review environment. The startup argument controls evaluator availability even if the Blueprint has a different default. Check the start command when syncing a Blueprint or rolling back. To restore private staging, set a strong staging key first, remove the flag, redeploy and verify that the staging form appears.
 
-The staging entry derives the exact web and MCP origins from RENDER_EXTERNAL_URL, requires production safety settings and uses the normal provider checks. Evaluation token issuance and external weather lookups are disabled. AI usage can consume quota. Use synthetic customer information.
+Both modes derive the browser and MCP origins from the exact HTTPS Render origin. The public mode skips only the outer staging gate. Private application APIs require a user, cookie writes require the correct origin, and MCP requires a bearer token. Rate limits and production checks stay enabled. The health endpoint tests database connectivity. AI quota and browser audio require separate checks.
 
-Voice defaults to the existing legacy configuration. To enable live voice, configure OPENAI_API_KEY through the dashboard and set VOICE_PROVIDER=openai_live and OPENAI_LIVE_ENABLED=true, then deploy. Verify microphone permission, WebRTC negotiation, sideband, audio output and a test conversation on a real device. Revert to legacy and false to disable. Never put API credentials in a Vite variable.
+Keep the Gemini API key and database URL server-side. Private mode also needs a random staging key of at least 32 characters. For optional GPT-Live, configure the OpenAI key and the documented voice flags in the service settings. Never put credentials in browser environment variables.
 
-## Verification and maintenance
+## Verification
 
-Run npm ci --include=dev, npm run typecheck, npm run build, npm run verify:data, npm test, npm run test:web, node --test deploy/access.test.mjs and node --test deploy/smoke.test.mjs. The smoke test uses throwaway local PostgreSQL and simulated AI. Historical evaluation outputs referenced by the original README are intentionally excluded from Git.
+Run these commands with Node 24 or later. The smoke tests create disposable loopback databases and cover both modes. The final command checks the deployed demo using a fresh evaluation profile.
 
-After an approved change, inspect the Blueprint plan, apply only intended changes and confirm the live commit. Verify the sign-in page, anonymous API refusal, health, login and a guest session. Check logs without copying request bodies, tokens or raw user data. Keep deploy/start.mjs aligned with the approved local entry when startup dependencies change.
+```sh
+npm ci --include=dev
+npm run typecheck
+npm run build
+npm run verify:data
+npm test
+npm run test:web
+node --test deploy/access.test.mjs
+node --test deploy/smoke.test.mjs
+node scripts/check-live.mjs
+```
 
-Free services share workspace usage limits. Free PostgreSQL expires 30 days after creation. Keep this database disposable. Replacing or rolling back the web service does not restore database contents.
+Free PostgreSQL instances have an expiration date. Arrange continued hosting before expiry if the demo must remain available. A web service rollback does not restore database contents.

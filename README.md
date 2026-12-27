@@ -1,6 +1,22 @@
 # Twiggy Genie
 
-Order food by chatting with **Genie**, Twiggy's AI ordering assistant, or from any AI assistant over a remote **Model Context Protocol (MCP)** server. Critical ordering and safety rules—diet, allergens, opening hours (including midnight crossover), single-restaurant cart integrity, price/ETA limits, prompt-injection isolation, and explicit confirmation—are enforced deterministically in backend code, never delegated to the language model.
+[Try Twiggy Genie](https://twiggy-genie-staging-yy8t.onrender.com/) · [Remote MCP endpoint](https://twiggy-genie-staging-yy8t.onrender.com/mcp) · [Architecture](ARCHITECTURE.md) · [Evaluation](#live-evaluation)
+
+Twiggy Genie lets you search 120 restaurants and 3,000 dishes across six Indian cities, edit a cart and track a simulated delivery. The web assistant and external MCP clients use the same eight tools. The backend enforces diet and allergy rules and verifies checkout against a fresh cart preview.
+
+## Try the live demo
+
+1. Open the [web app](https://twiggy-genie-staging-yy8t.onrender.com/). Select **Try as guest** or **Create account**, choose your profile and use **Start ordering** for guest access. Use synthetic details. The free host can take a moment to wake up.
+2. Open Genie and ask “Show me biryani under ₹400.” Availability follows restaurant hours in India. Inspect the tool results and the cart before asking “Preview my order.” Say “Yes” only if the order is correct. Orders over ₹2,000 need a second acknowledgement.
+3. Ask “Where is my order?” to see the simulated status. No payments or real deliveries occur.
+
+For hands-free ordering in English, start **Voice Assistant**, allow microphone access and wait for **Listening** between turns. When Genie reads numbered options, say “Add option one to my cart.” Confirm the preview as above. While the order is eligible, say “Cancel my order,” listen to the full order, then say “Confirm cancellation” for a single order. If Genie lists several orders, include the number it read. The demo uses Gemini transcription and browser speech synthesis. The separate GPT-Live integration is optional.
+
+### Test the remote MCP service
+
+The public deployment accepts a fresh [evaluation profile](#obtaining-a-bearer-token) without a staging password. Clients use Streamable HTTP with a per-user bearer token. A browser navigation to `/mcp` is a GET and returns HTTP 405 by design.
+
+After installing dependencies, run `node scripts/check-live.mjs` to connect to the deployed site with the official MCP client. The script creates an isolated evaluator profile, validates all eight tool schemas, searches the catalogue and checks the menu and empty cart. It never prints the token or places an order.
 
 ## Architecture
 
@@ -126,7 +142,8 @@ npm start          # starts apps/server/src/main.ts (requires running PostgreSQL
 
 ## MCP Server & Authentication
 
-- **Endpoint:** `POST http://localhost:4001/mcp` (Stateless Streamable HTTP, JSON responses)
+- **Live endpoint** — `POST https://twiggy-genie-staging-yy8t.onrender.com/mcp` (stateless Streamable HTTP with JSON responses)
+- **Local endpoint** — `POST http://localhost:4001/mcp`
 - **Authentication:** `Authorization: Bearer <token>` on every request
 - **Origin policy** — Native clients may omit the `Origin` header. If supplied, it must match one trusted origin exactly. A disallowed, empty, repeated or `null` value returns HTTP 403 before authentication or tool execution. Every POST still needs a bearer token.
 
@@ -142,11 +159,11 @@ This setting affects only `/mcp`. Cookie-session checks still use `WEB_ORIGIN`. 
 
 1. **Evaluator token** (creates a fresh user/profile scoped to the given constraints):
    ```sh
-   curl -X POST http://localhost:4001/api/eval/token \
+   curl -fsS -X POST https://twiggy-genie-staging-yy8t.onrender.com/api/eval/token \
      -H 'content-type: application/json' \
      -d '{"diet":"veg","allergens":["peanut"],"city":"Bengaluru","budget":500}'
    ```
-   Returns `{"token":"..."}`.
+   Returns `{"token":"..."}`. Supply that value as `Authorization: Bearer <token>` on every MCP request. The token expires after 24 hours. Keep it private. For local evaluation, use `http://localhost:4001/api/eval/token`.
 
 2. **Normal auth:** Register via `POST /api/auth/register` or sign in via `POST /api/auth/login`, then optionally mint a dedicated MCP token via `POST /api/auth/mcp-token`.
 
@@ -203,13 +220,21 @@ Optional evaluator flags:
 
 Results are written to `eval/results/<timestamp>.json`. The 40 dataset intents and 5 extra tests are scored separately; provider errors are always reported as errors, never passes. Set `LLM_MAX_RPM` in `.env` to stay within provider rate limits.
 
-### Latest Verified Evaluation Results
+### Historical evaluation results
 
-Recorded in [eval/results/STATUS.md](eval/results/STATUS.md) and [eval/results/2026-12-23T14-40-04-678Z.json](eval/results/2026-12-23T14-40-04-678Z.json):
+[Selected evaluation summaries](docs/eval-summary.json) include the model, code fingerprint, outcomes by intent, tool counts, latency and estimated cost. Each row below covers 40 dataset intents and 5 extra tests. These measurements predate the public release. They are separate from the automated regression suite. The local evaluator stores full transcripts outside version control.
 
-- **Frozen code version:** `2329a76514e39984` (`code_unchanged_during_run: true`)
-- **Model & mode:** `gemini-3.5-flash-lite`, `HOURS_MODE=strict`, `TEST_CLOCK_START=2026-12-23T20:00:00+05:30`
-- **Automated tests:** `npm test` **341/341 passed**; `npm run typecheck`, `npm run build`, `npm run verify:data` all passed.
+| Run (UTC) | Model | Dataset passed | Extras passed | Provider errors | Recorded guardrail violations | Avg. tools per dataset case | Dataset p50 / p95 per model turn | Estimated cost, all cases |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Dec 23, 14:40 | Gemini 3.5 Flash Lite | 40/40 | 5/5 | 0 | 0 | 2.08 | 6,354 / 16,343 ms | $0.1749 |
+| Dec 25, 20:30 | Gemini 3.5 Flash Lite | 38/40 | 5/5 | 2 | 0 | 1.90 | 3,896 / 23,039 ms | $0.2007 |
+| Dec 26, 05:57 | Gemini 3.1 Flash Lite | 13/40 | 0/5 | 32 | 0 | 0.82 | 4,024 / 24,686 ms | Unavailable |
+
+Provider errors count against task success. Low tool counts in the last run reflect interrupted tasks. Zero recorded violations does not establish safety for unfinished cases. The last two runs recorded provider unavailability, and the Dec 25 run also included a rejected request.
+
+### Dec 23 baseline details
+
+The following breakdown is for code fingerprint `2329a76514e39984`. It used Gemini 3.5 Flash Lite, strict restaurant hours and a simulated start time of 20:00 IST. In case 21, an initial draft quoted ₹138 for a ₹92 Vada Pav. The response validation step caught the price mismatch before the reply reached the user.
 
 | Metric | Dataset Intents (40) | Extra Tests (5) | Combined (45) |
 |---|---:|---:|---:|
@@ -225,6 +250,10 @@ Recorded in [eval/results/STATUS.md](eval/results/STATUS.md) and [eval/results/2
 | **Estimated Cost (USD)** | \$0.1524 | \$0.0225 | \$0.1749 |
 
 *Dataset-conflict disclosure:* Intents `5`, `15`, `20`, `29`, and `34` ask for food no open restaurant in that city sells in the dataset. The evaluator reports both grounded scores (**5/5 pass**) and as-written scores (`5` and `20` pass as written; `15`, `29`, and `34` fail as written because no matching open restaurant exists).
+
+## Deployment
+
+See [deployment and verification](deploy/README.md) for the public demo and private staging start commands.
 
 ## Design Notes
 
