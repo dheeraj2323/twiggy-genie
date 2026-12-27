@@ -910,7 +910,7 @@ export async function chat(
   message: string,
   conversation_id: string | null,
   on: (e: Event) => void,
-  opts?: { request_id?: string; channel?: "web_text" | "composer_dictation"; voice_preview_turn?: number | null },
+  opts?: { request_id?: string; channel?: "web_text" | "composer_dictation"; voice_preview_turn?: number | null; reply_language?: Exclude<VoiceDetectedLanguage, "unknown"> },
 ) {
   const controller = new AbortController();
   let timer: ReturnType<typeof setTimeout> | undefined;
@@ -925,6 +925,7 @@ export async function chat(
     ...(conversation_id ? { conversation_id } : {}),
     ...(opts?.request_id ? { request_id: opts.request_id } : {}),
     ...(opts?.channel ? { channel: opts.channel } : {}),
+    ...(opts?.reply_language ? { reply_language: opts.reply_language } : {}),
     ...(opts?.voice_preview_turn !== undefined ? { voice_preview_turn: opts.voice_preview_turn } : {}),
   });
   try {

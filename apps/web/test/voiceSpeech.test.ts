@@ -187,3 +187,16 @@ describe("resolveSpeechVoice & VoiceSpeaker", () => {
     expect(synth.cancel).toHaveBeenCalled();
   });
 });
+
+it("keeps Hindi speech, including currency and time, when only English voices are listed", () => {
+  const { synth, utterances } = makeMockSynth([makeVoice("Rishi", "en-IN")]);
+  const speaker = new VoiceSpeaker({ speechSynthesis: synth, UtteranceCtor: MockUtterance as unknown as typeof SpeechSynthesisUtterance });
+  const resolution = speaker.speak("कुल ₹1,250। ETA 20 min।", "hi-IN");
+  expect(utterances[0].lang).toBe("hi-IN");
+  expect(utterances[0].voice).toBeNull();
+  expect(utterances[0].text).toContain("1250 रुपये");
+  expect(utterances[0].text).toContain("20 मिनट");
+  expect(utterances[0].text).not.toMatch(/[a-z]/i);
+  expect(resolution.notice).toBeTruthy();
+  speaker.dispose();
+});

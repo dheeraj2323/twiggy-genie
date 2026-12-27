@@ -42,7 +42,15 @@ const HINGLISH_MARKERS = new Set([
   "zyada",
   "jyada",
   "rupaye",
-  "rupee",
+  "kahan",
+  "kaise",
+  "kya",
+  "shukriya",
+  "namaste",
+  "mere",
+  "dono",
+  "pichle",
+  "pichla",
   "andar",
   "wala",
   "wali",
@@ -55,8 +63,6 @@ const HINGLISH_MARKERS = new Set([
   "mera",
   "meri",
   "ek",
-  "do",
-  "teen",
   "chaar",
 ]);
 
@@ -224,6 +230,12 @@ export function analyzeUtteranceLanguage(input: {
     } else if (teHits >= 1 && enHits >= 1) {
       detected = "te-IN";
       codeSwitched = true;
+    } else if (detected === "en-IN" && (hiHits >= 2 ||
+        /\b(?:mujhe|mujhko|chahiye|chahie|dikhao|dikhaiye|batao|bataiye|mangwao|shukriya|dhanyavaad|dhanyawad)\b/i.test(text) ||
+        /^(?:namaste|hindi (?:mein|me) (?:bolo|boliye|baat karo|jawab do))[.! ]*$/i.test(text))) {
+      // A dish name plus one distinctive Hindi verb is enough even if the provider
+      // labelled the Latin transcription English. Don't relax unknown-language holds.
+      detected = "hi-IN";
     } else if (hiHits >= 2 && detected === "unknown") {
       detected = "hi-IN";
     } else if (knHits >= 2 && detected === "unknown") {

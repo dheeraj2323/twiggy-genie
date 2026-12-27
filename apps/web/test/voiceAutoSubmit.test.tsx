@@ -723,3 +723,24 @@ describe("Automatic Submission of Valid Voice Utterances (Items 1–20)", () => 
     engine.dispose();
   });
 });
+
+it("speaks the exact Hindi checkout amount and budget warning, and withholds approval on an unknown warning", () => {
+  const preview = {
+    restaurant: { name: "Chaat Hub 1" }, items: [{ quantity: 6, name: "Mysore Masala Dosa" }],
+    total: 2058, expires_at: new Date(Date.now() + 300_000).toISOString(),
+    warnings: [{ code:"OVER_PROFILE_BUDGET", message:"Total ₹2,058 is over the usual budget of ₹500" }],
+  } as Preview;
+  const prompt = () => voiceCheckoutPrompt({ type:"preview", preview, big_order_step:true, preview_turn:2 }, "conversation", "hi-IN");
+  const result = prompt()!;
+  expect(result.text).toContain("6 × मैसूर मसाला डोसा");
+  expect(result.text).toContain("कुल ₹2058");
+  expect(result.text).toContain("₹500");
+  expect(result.text).toContain("एक बार और");
+  expect(result.text).not.toMatch(/[a-z]/i);
+  expect(result.preview.turn).toBe(2);
+  preview.warnings = [{ code:"ALLERGEN_UNVERIFIED", message:"Unable to verify" }];
+  expect(prompt()).toBeNull();
+  preview.warnings = [];
+  preview.items = Array(40).fill(preview.items[0]);
+  expect(prompt()).toBeNull();
+});

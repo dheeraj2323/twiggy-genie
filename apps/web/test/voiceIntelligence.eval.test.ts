@@ -562,3 +562,43 @@ describe("24-Scenario Voice Intelligence Evaluation Suite [SIMULATED HARNESS]", 
     engine3.dispose();
   });
 });
+
+it("keeps Hindi for a dish and a short Yes, switches on a full English turn, and resets on restart", async () => {
+  vi.useFakeTimers();
+  const h = createSimHarness();
+  const turns = [
+    readyResult("मुझे कुछ हल्का खाना है", "hi-IN"),
+    readyResult("Masala dosa", "en-IN"),
+    readyResult("Yes", "en-IN"),
+    readyResult("Show my orders", "en-IN"),
+    readyResult("Mera order kahan hai", "hi-IN", true),
+  ];
+  const sent: {text: string; replyLanguage?: string}[] = [];
+  const engine = new ContinuousVoiceEngine({
+    recorder: h.recorder, speaker: h.speaker, relistenDelayMs: 250,
+    transcribeFn: async () => turns[sent.length],
+    onSubmitTranscript: async (text, meta) => {
+      sent.push({text, replyLanguage: meta.replyLanguage});
+      engine.handleAssistantReply({ ...meta, id: sent.length, text: sent.length === 4 ? "Here you go." : "कुल ₹250।" });
+    },
+  });
+  await engine.startSession();
+  for (const turn of turns) {
+    h.setAmp(0.32);
+    await vi.advanceTimersByTimeAsync(250);
+    h.setAmp(0);
+    await vi.advanceTimersByTimeAsync(1600);
+    await flush();
+    expect(sent.at(-1)?.text).toBe(turn.transcript);
+    h.utterances.at(-1)?.onend?.();
+    await vi.advanceTimersByTimeAsync(260);
+  }
+  const expected = ["hi-IN", "hi-IN", "hi-IN", "en-IN", "hi-IN"];
+  expect(sent.map(v => v.replyLanguage)).toEqual(expected);
+  expect(h.utterances.map(v => v.lang)).toEqual(expected);
+  expect(h.utterances[0].text).toContain("250 रुपये");
+  engine.endSession();
+  await engine.startSession();
+  expect(engine.getSnapshot().speechLang).toBe("en-IN");
+  engine.dispose();
+});

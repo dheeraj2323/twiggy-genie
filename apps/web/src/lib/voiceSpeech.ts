@@ -23,9 +23,10 @@ export interface VoiceResolution {
  * Formats a displayed Genie reply into concise, natural spoken text without modifying the UI text.
  * Strips markdown, bullets, internal IDs, and raw JSON; speaks ₹ currency and abbreviations naturally.
  */
-export function formatSpokenText(raw: string, maxChars = 420): string {
+export function formatSpokenText(raw: string, maxChars = 420, lang: SpeechLanguage = "en-IN"): string {
   if (!raw || !raw.trim()) return "";
   const trimmed = raw.trim();
+  const hi = lang === "hi-IN";
 
   // Never read raw JSON objects or arrays aloud
   if ((trimmed.startsWith("{") && trimmed.endsWith("}")) || (trimmed.startsWith("[") && trimmed.endsWith("]"))) {
@@ -42,6 +43,7 @@ export function formatSpokenText(raw: string, maxChars = 420): string {
     .replace(/^#{1,6}\s+/gm, "")
     .replace(/[*_`~]/g, "")
     // Remove internal IDs (UUIDs, confirmation tokens, catalogue IDs like R001 / D0001)
+    .replace(/ऑर्डर संख्या\s*[a-f0-9-]{36}।?/gi, "")
     .replace(/\bOrder ID:\s*[a-f0-9-]{8,}\b\.?/gi, "")
     .replace(/\b[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\b/gi, "")
     .replace(/\bconf_[A-Za-z0-9_-]{6,}\b/g, "")
@@ -52,16 +54,17 @@ export function formatSpokenText(raw: string, maxChars = 420): string {
     // Currency ₹1,250 or ₹270 -> "1250 rupees" / "270 rupees"
     .replace(/₹\s*(\d[\d,]*)(?:\.(\d+))?/g, (_m, whole: string, dec?: string) => {
       const clean = whole.replaceAll(",", "");
-      return dec ? `${clean}.${dec} rupees` : `${clean} rupees`;
+      return (dec ? `${clean}.${dec}` : clean) + (hi ? " रुपये" : " rupees");
     })
     // Quantity symbol "2 × Dish" -> "2 Dish"
     .replace(/\b(\d+)\s*[×x]\s+/g, "$1 ")
     // Common abbreviations
-    .replace(/\b(\d+)\s*mins?\b/gi, "$1 minutes")
-    .replace(/\bapprox\.?\b/gi, "approximately")
-    .replace(/\bETA\b/g, "estimated delivery time")
+    .replace(/\b(\d+)\s*mins?\b/gi, hi ? "$1 मिनट" : "$1 minutes")
+    .replace(/\bapprox\.?\b/gi, hi ? "लगभग" : "approximately")
+    .replace(/\bETA\b/g, hi ? "पहुँचने का अनुमानित समय" : "estimated delivery time")
     // Collapse newlines into sentence pauses
-    .replace(/\n+/g, ". ")
+    .replace(/\n+/g, hi ? "। " : ". ")
+    .replace(/।\s*।/g, "।")
     .replace(/\.\s*\./g, ".")
     .replace(/\s+/g, " ")
     .trim();
@@ -71,7 +74,7 @@ export function formatSpokenText(raw: string, maxChars = 420): string {
 
   // Truncate cleanly at a sentence boundary when possible
   const slice = s.slice(0, maxChars);
-  const lastPeriod = Math.max(slice.lastIndexOf(". "), slice.lastIndexOf("? "), slice.lastIndexOf("! "));
+  const lastPeriod = Math.max(slice.lastIndexOf("। "), slice.lastIndexOf(". "), slice.lastIndexOf("? "), slice.lastIndexOf("! "));
   if (lastPeriod >= Math.floor(maxChars * 0.45)) {
     return slice.slice(0, lastPeriod + 1).trim();
   }
@@ -81,6 +84,13 @@ export function formatSpokenText(raw: string, maxChars = 420): string {
 
 export function resolveSpeechVoice(voices: SpeechSynthesisVoice[], requestedLang: SpeechLanguage): VoiceResolution {
   const label = SPEECH_LANGUAGE_OPTIONS.find((o) => o.code === requestedLang)?.label ?? requestedLang;
+  // Some browsers can synthesize hi-IN even before exposing a matching voice.
+  // Pinning an English voice here overrides the language on the utterance.
+  if (requestedLang === "hi-IN") {
+    const voice = voices.find(v => /^hi[-_]in$/i.test(v.lang)) ?? voices.find(v => /^hi(?:[-_]|$)/i.test(v.lang));
+    return { voice: voice ?? null, requestedLang, exactMatch: !!voice, fallbackUsed: !voice,
+      notice: voice ? null : "हिंदी की आवाज़ नहीं मिली। अगर आवाज़ न आए तो अपने उपकरण में हिंदी की आवाज़ जोड़ें।" };
+  }
   if (!voices.length) {
     return {
       voice: null,
@@ -186,7 +196,7 @@ export class VoiceSpeaker {
     this.stop();
 
     const resolution = this.resolveVoice(lang);
-    const spoken = formatSpokenText(rawText);
+    const spoken = formatSpokenText(rawText, 420, lang);
     if (!spoken) {
       callbacks.onEnd?.();
       return resolution;
@@ -201,7 +211,7 @@ export class VoiceSpeaker {
     const utterance = new this.UtteranceCtor(spoken);
     if (resolution.voice) {
       utterance.voice = resolution.voice;
-      utterance.lang = resolution.voice.lang;
+      utterance.lang = lang === "hi-IN" ? lang : resolution.voice.lang;
     } else {
       utterance.lang = lang;
     }

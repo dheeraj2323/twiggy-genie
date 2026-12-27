@@ -122,7 +122,7 @@ function buildTranscriptionPrompt(languageHint: VoiceLanguageHint, expectingConf
     "Rules:",
     "- Never invent missing words, dish names, quantities, prices, or allergens.",
     "- If audio is silent, unintelligible, or background noise, return transcript \"\", english_text null, confidence 0.0, confirm_intent \"none\".",
-    "- Preserve the original spoken language in `transcript`.",
+    "- Preserve the original spoken language in `transcript`. For Hindi use Devanagari, keeping English words actually spoken. Tag Hindi sentences containing English food names hi-IN. Never translate an affirmative into yes in the transcript.",
     "- Provide a faithful canonical English version in `english_text` (or null if uncertain/silent). Keep dish names, quantities, rupee numbers, and allergens exact.",
     "- Set `detected_language` to one of: \"en-IN\", \"hi-IN\", \"kn-IN\", \"te-IN\", \"unknown\".",
     "- Set `confidence` to a realistic number between 0.0 and 1.0.",

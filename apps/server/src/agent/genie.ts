@@ -12,6 +12,12 @@ import { connectLocal, toolList } from "../mcp.ts";
 import { tools as mcpTools } from "../schemas.ts";
 import type { Services } from "../services.ts";
 import type { Message, Provider, Reply, ToolResult, Usage } from "./provider.ts";
+import { hindiRetry, hindiUncertain } from "../../../shared/hindi.ts";
+import {
+  hindiAllergy, hindiInstruction, hindiNoOrders, hindiOrder, hindiPreview, hindiPreviewIntro,
+  hindiReply, hindiSimulated, hindiTracking, hindiUnknownOrder,
+} from "./hindiVoice.ts";
+import type { SupportedVoiceLanguage } from "../domain/voiceLanguage.ts";
 import { relativeOrderIndex } from "./relativeOrder.ts";
 import { orderStatusScope, planStatus, statusLine } from "./orderStatus.ts";
 import { TURN_MODEL_MS, withinModelDeadline } from "./modelDeadline.ts";
@@ -294,7 +300,9 @@ export function genieService(s: Services, provider: Provider) {
       };
     },
 
-    async chat(userId: string, conversationId: string | undefined, text: string, emit: (e: GenieEvent) => void, voicePreviewTurn?: number | null) {
+    async chat(userId: string, conversationId: string | undefined, text: string, emit: (e: GenieEvent) => void, voicePreviewTurn?: number | null, replyLanguage?: SupportedVoiceLanguage) {
+      // Request-scoped reply preference only. Never replace the text used for authorization.
+      const hi = replyLanguage === "hi-IN";
       const id = await open(userId, conversationId);
       const leaseId = randomUUID();
       // Atomically acquire the conversation lease, advance durable turn identity, and consume any
@@ -389,7 +397,7 @@ export function genieService(s: Services, provider: Provider) {
           emit({
             type: "error",
             code: "CONVERSATION_LEASE_LOST",
-            message,
+            message: hi ? hindiUncertain : message,
             recoverable: false,
             can_retry: false,
           });
@@ -871,15 +879,18 @@ export function genieService(s: Services, provider: Provider) {
         added.push({ role: "assistant", text: t, toolCalls: [] });
         emit({ type: "message", text: t, ...(short === undefined ? {} : { short }) });
       };
-      const showPreview = async (preview: any, intro = "") => {
+      const showPreview = async (preview: any, intro = "", refresh = false) => {
         const nextPending: Pending = { confirmation_id: preview.confirmation_id, turn: st.turn, stage: "preview", preview };
         const saved = await persistPending(nextPending);
         if (!saved) {
-          say("I couldn't save your order summary for confirmation right now, so nothing has been placed. Please ask me to preview your order again.");
+          say(hi ? "विवरण सहेजा नहीं जा सका। ऑर्डर नहीं दिया गया है। कृपया फिर से विवरण माँगें।" : "I couldn't save your order summary for confirmation right now, so nothing has been placed. Please ask me to preview your order again.");
           return;
         }
         const { confirmation_id: _, ...safe } = preview;
-        say(`${intro ? `${intro}\n\n` : ""}${previewText(preview)}`, intro);
+        if (hi) {
+          const review = refresh ? "पुराना विवरण अब मान्य नहीं है। ऑर्डर नहीं दिया गया है। कृपया नया विवरण जाँचें।" : hindiPreviewIntro;
+          say(review + "\n" + hindiPreview(preview), review);
+        } else say(`${intro ? `${intro}\n\n` : ""}${previewText(preview)}`, intro);
         emit({ type: "preview", preview: safe, big_order_step: false, preview_turn: st.turn });
       };
 
@@ -951,8 +962,10 @@ export function genieService(s: Services, provider: Provider) {
         const pending = capturedPending;
         st.pending = undefined;
         const customerIntent = analyzeOrderIntent(text);
-        const relative = relativeOrderIndex(text);
-        const scope = relative === null && customerIntent.cancelIntent === "none" ? orderStatusScope(text) : null;
+        const tracking = hi && customerIntent.cancelIntent === "none" ? hindiTracking(text) : null;
+        const relative = typeof tracking === "number" ? tracking : relativeOrderIndex(text);
+        const scope = relative === null && customerIntent.cancelIntent === "none"
+          ? (typeof tracking === "string" ? tracking : orderStatusScope(text)) : null;
         const untrackedDeclared = [...new Set([...st.avoid, ...recorded.untracked_allergens])].filter(
           (a) => !LABELLED_ALLERGENS.includes(a),
         );
@@ -962,7 +975,7 @@ export function genieService(s: Services, provider: Provider) {
         // (which establishes `clarificationAuthorizedRevision` for the current revision above).
         if (recorded.stale) {
           say(
-            "Newer allergy information was recorded on your active order since my last question, so I have kept your allergy safeguard active. Please clarify all allergens you need to avoid before ordering.",
+            hi ? "एलर्जी की जानकारी बदली है। " + hindiAllergy : "Newer allergy information was recorded on your active order since my last question, so I have kept your allergy safeguard active. Please clarify all allergens you need to avoid before ordering.",
           );
           return;
         }
@@ -975,7 +988,8 @@ export function genieService(s: Services, provider: Provider) {
               st.clarificationAuthorizedRevision = recorded.allergy_revision;
             }
             say(
-              recorded.allergy_unresolved
+              hi ? (recorded.allergy_unresolved ? hindiAllergy : "एलर्जी की पूरी जानकारी उपलब्ध नहीं है, इसलिए ऑर्डर नहीं दिया जा सकता।")
+              : recorded.allergy_unresolved
                 ? "Before I can place an order, please tell me the exact allergens you need to avoid (for example, \"My only allergy is peanuts\") so I can verify your cart."
                 : `I cannot automatically place this order because ${untrackedDeclared.join(", ")} is not tracked in the available catalogue allergen data, so safety cannot be verified.`,
             );
@@ -994,12 +1008,12 @@ export function genieService(s: Services, provider: Provider) {
             // Preserve personal allergy declarations (st.avoid) across completed orders; clear per-order limits and clarification auth.
             st.cap = undefined; st.eta = undefined; st.clarificationAuthorizedRevision = undefined;
             await persistUnverifiedRef(undefined);
-            say(formatPlacedReply(r.result, { reconciled: Boolean(r.reconciled) }));
+            say(hi ? hindiOrder(r.result) : formatPlacedReply(r.result, { reconciled: Boolean(r.reconciled) }));
             emitOrderOnce(r.result);
           } else if (r.uncertain || r.result?.error?.code === "MUTATION_OUTCOME_UNKNOWN") {
             // Keep a private reconciliation reference (NEVER st.pending) so a follow-up check can verify a late commit without authorizing another placement.
             await persistUnverifiedRef({ confirmation_id: pending.confirmation_id, turn: st.turn });
-            say(formatUnknownPlacementReply());
+            say(hi ? hindiUncertain : formatUnknownPlacementReply());
           } else if (r.result?.error?.code === "CONFIRMATION_USED") {
             const rec = await reconcilePlacement(pending.confirmation_id, { boundedRetry: false });
             if (rec.status === "committed") {
@@ -1007,27 +1021,27 @@ export function genieService(s: Services, provider: Provider) {
               await persistUnverifiedRef(undefined);
               committedMutation = { kind: "place", order: rec.order, reconciled: true };
               orderLedger.recordPlaceSuccess(rec.order, true);
-              say(formatPlacedReply(rec.order, { alreadyPlaced: true }));
+              say(hi ? "यह ऑर्डर पहले ही दिया जा चुका है। " + hindiOrder(rec.order) : formatPlacedReply(rec.order, { alreadyPlaced: true }));
               emitOrderOnce(rec.order);
             } else {
-              say("That confirmation was already used, and I couldn't verify an associated order. Please check Orders before trying again.");
+              say(hi ? hindiUncertain : "That confirmation was already used, and I couldn't verify an associated order. Please check Orders before trying again.");
             }
           } else if (r.result?.error?.code === "BIG_ORDER_ACK_REQUIRED") {
             const savedBig = await persistPending({ ...pending, turn: st.turn, stage: "big_order" });
             if (!savedBig) {
-              say("I couldn't save the large-order confirmation state right now, so nothing has been placed. Please preview your order again.");
+              say(hi ? "पुष्टि सहेजी नहीं जा सकी। ऑर्डर नहीं दिया गया है। कृपया फिर से विवरण माँगें।" : "I couldn't save the large-order confirmation state right now, so nothing has been placed. Please preview your order again.");
               return;
             }
-            say(`This is a large order: ${rupees(pending.preview.total)}, which is above ${rupees(2000)}. Nothing has been placed yet. Reply "yes" once more to acknowledge the amount and place it.`);
+            say(hi ? hindiPreview(pending.preview, true) : `This is a large order: ${rupees(pending.preview.total)}, which is above ${rupees(2000)}. Nothing has been placed yet. Reply "yes" once more to acknowledge the amount and place it.`);
             const { confirmation_id: _, ...safe } = pending.preview;
             emit({ type: "preview", preview: safe, big_order_step: true, preview_turn: st.turn });
           } else if (["CONFIRMATION_EXPIRED", "CONFIRMATION_CART_MISMATCH"].includes(r.result?.error?.code)) {
             const again = await call("preview_order", constrain("preview_order", {}, st));
-            if (again.ok) await showPreview(again.result, r.result.error.code === "CONFIRMATION_EXPIRED" ? "That summary expired, so nothing was placed. Here is a fresh one." : "Your cart or address changed after the summary, so nothing was placed. Here is the current one.");
-            else say(`I couldn't place that order: ${again.result.error.message}.`);
+            if (again.ok) await showPreview(again.result, r.result.error.code === "CONFIRMATION_EXPIRED" ? "That summary expired, so nothing was placed. Here is a fresh one." : "Your cart or address changed after the summary, so nothing was placed. Here is the current one.", true);
+            else say(hi ? "ऑर्डर नहीं दिया जा सका। कृपया टोकरी जाँचें।" : `I couldn't place that order: ${again.result.error.message}.`);
           } else {
             orderLedger.recordPlaceFailure(r.result?.error?.code ?? "ERROR", r.result?.error?.message ?? "Request rejected");
-            say(`I couldn't place that order: ${r.result?.error?.message ?? "the request was rejected"}.`);
+            say(hi ? "ऑर्डर नहीं दिया जा सका। कृपया टोकरी जाँचें।" : `I couldn't place that order: ${r.result?.error?.message ?? "the request was rejected"}.`);
           }
           return;
         }
@@ -1056,19 +1070,19 @@ export function genieService(s: Services, provider: Provider) {
             // all owned orders. The recovered order may occupy a different slot.
             if (relative === null) {
               orderLedger.recordTrackSuccess(rec.order);
-              say(formatPlacedReply(rec.order, { reconciled: true }));
+              say(hi ? hindiOrder(rec.order) : formatPlacedReply(rec.order, { reconciled: true }));
               emitOrderOnce(rec.order);
               return;
             }
           } else {
-            say("I couldn't verify whether your recent order went through. Please check Orders before trying again to avoid a duplicate.");
+            say(hi ? hindiUncertain : "I couldn't verify whether your recent order went through. Please check Orders before trying again to avoid a duplicate.");
             return;
           }
         }
 
         if (relative !== null) {
           if (st.unverifiedPlacement) {
-            say("I couldn't verify your recent order. Please check Orders before trying again.");
+            say(hi ? hindiUncertain : "I couldn't verify your recent order. Please check Orders before trying again.");
             return;
           }
           // Resolve against one owned snapshot. Never let a missing or ambiguous
@@ -1080,12 +1094,12 @@ export function genieService(s: Services, provider: Provider) {
           }
           const target = orders[relative];
           if (!target) {
-            say(orders.length ? "I can see only one order. There isn't an earlier one. Would you like the status of your latest order?" : "I couldn't find any orders on your account.");
+            say(hi ? (orders.length ? "एक ही ऑर्डर मिला। उससे पहले का कोई ऑर्डर नहीं है।" : hindiNoOrders) : orders.length ? "I can see only one order. There isn't an earlier one. Would you like the status of your latest order?" : "I couldn't find any orders on your account.");
             return;
           }
           if (!isVerifiedOrderView(target) || !Number.isFinite(Date.parse(target.placed_at)) ||
               orders.some((o, i) => i !== relative && o.placed_at === target.placed_at)) {
-            say("I can't tell which order you mean. Please share the order ID from Orders.");
+            say(hi ? "कृपया बताइए कि आप किस ऑर्डर की बात कर रहे हैं।" : "I can't tell which order you mean. Please share the order ID from Orders.");
             return;
           }
           const tracked = await call("track_order", { order_id: target.order_id });
@@ -1094,17 +1108,18 @@ export function genieService(s: Services, provider: Provider) {
             return;
           }
           if (!tracked.ok || !isVerifiedOrderView(tracked.result) || tracked.result.order_id !== target.order_id) {
-            say("I couldn't verify that order's status. Please check Orders or ask with its exact order ID.");
+            say(hi ? hindiUnknownOrder : "I couldn't verify that order's status. Please check Orders or ask with its exact order ID.");
             return;
           }
           const intro = relative ? "Here's the order just before your latest one. " : "Here's your latest order. ";
-          say(intro + formatSingleOrderReply(tracked.result, "track"));
+          say(hi ? (relative ? "आपका पिछला ऑर्डर। " : "आपका सबसे हाल का ऑर्डर। ") + hindiOrder(tracked.result) + " " + hindiSimulated
+            : intro + formatSingleOrderReply(tracked.result, "track"));
           emitOrderOnce(tracked.result);
           return;
         }
 
         if (scope && !st.unverifiedPlacement) {
-          const plan = planStatus(scope, await s.orders.statusTargets(userId), MAX_TOOL_CALLS);
+          const plan = planStatus(scope, await s.orders.statusTargets(userId), MAX_TOOL_CALLS, hi);
           if (!(await ownsLease())) {
             abortLeaseLost("Your conversation moved on before I could check your orders.");
             return;
@@ -1124,16 +1139,16 @@ export function genieService(s: Services, provider: Provider) {
               }
               if (tracked.ok && isVerifiedOrderView(tracked.result) && tracked.result.order_id === order_id) {
                 verified.push(tracked.result);
-                lines.push(statusLine(tracked.result, i + 1));
+                lines.push(hi ? hindiOrder(tracked.result, i + 1) : statusLine(tracked.result, i + 1));
               } else {
-                lines.push("I couldn't verify order " + (i + 1) + ". Please check Orders for its status.");
+                lines.push(hi ? "ऑर्डर " + (i + 1) + " की स्थिति की पुष्टि नहीं हो सकी।" : "I couldn't verify order " + (i + 1) + ". Please check Orders for its status.");
               }
             }
             if (!(await ownsLease())) {
               abortLeaseLost("Your conversation moved on before I could finish checking your orders.");
               return;
             }
-            if (verified.some(o => typeof o.minutes_remaining === "number")) lines.push("Tracking times are simulated.");
+            if (verified.some(o => typeof o.minutes_remaining === "number")) lines.push(hi ? hindiSimulated : "Tracking times are simulated.");
             say(lines.join("\n"));
             for (const order of verified) emitOrderOnce(order);
             return;
@@ -1154,7 +1169,9 @@ export function genieService(s: Services, provider: Provider) {
                 weatherRequested: ctxIntent.needsWeather,
               }
             : null;
-        const system = systemPrompt(profile, s.clock.now(), st, dietCtx, extraCtx);
+        const system = systemPrompt(profile, s.clock.now(), st, dietCtx, extraCtx) +
+          (hi ? hindiInstruction : replyLanguage === "en-IN" ? "\nReply in English for this turn." : "");
+        let lastErrorCode: string | undefined;
         let preview: any = null, nameUnclear = false, lastSearch: any = null, lastMenu: any = null, lastCart: any = null, openList: OpenList | null = null;
         const asksOpen = asksOpenRestaurants(text);
         const fixes: Message[] = []; // rejected drafts and corrections: shown to the model this turn, never stored
@@ -1611,7 +1628,9 @@ export function genieService(s: Services, provider: Provider) {
               : [];
             if (problems.length) {
               rejected_drafts.push({ draft: out, problems });
-              if (rejected_drafts.length <= MAX_REWRITES) {
+              // Hindi has deterministic, evidence-backed fallbacks below. A rejected
+              // draft never needs to trigger a new model turn or tool execution there.
+              if (!hi && rejected_drafts.length <= MAX_REWRITES) {
                 fixes.push({ role: "assistant", text: out, toolCalls: [] }, { role: "user", text: `[Automatic check, not the user] That draft was not sent because:\n- ${problems.join("\n- ")}\nWrite the reply again using only facts from tool results. Search first if you need to. Do not mention this check.` });
                 continue;
               }
@@ -1691,10 +1710,19 @@ export function genieService(s: Services, provider: Provider) {
             if (preview) {
               const menu = (await s.pool.query("select id,name,price,restaurant_id from dishes where id = any($1)", [preview.items.map((i: any) => i.dish_id)])).rows;
               const wrong = summaryProblems(preview, menu, collectFacts(added.flatMap((m) => (m.role === "tool" ? m.results.filter((r) => r.ok && (r.name === "search_restaurants" || r.name === "get_menu")).map((r) => r.result) : []))).dishes);
-              if (wrong.length) { say(`I can't show a summary yet, because ${wrong.join(" and ")}. Nothing was placed. Shall I check the menu again?`); return; }
+              if (wrong.length) { say(hi ? "विवरण की पुष्टि नहीं हो सकी। ऑर्डर नहीं दिया गया है। क्या मैं फिर से जाँचूँ?" : `I can't show a summary yet, because ${wrong.join(" and ")}. Nothing was placed. Shall I check the menu again?`); return; }
               // Allow only positively verified cart-add/review intros; replace any unchecked provider sentence with SAFE_PREVIEW_INTRO.
               const trustedIntro = out && isSafePreviewIntro(out) ? out : SAFE_PREVIEW_INTRO;
               await showPreview(preview, trustedIntro);
+            }
+            else if (hi) {
+              say(hindiReply({
+                original: text, draft: out, evidence: orderLedger.snapshot(),
+                orderQuestion: customerIntent.readPolicy === "explicit_ids" || customerIntent.readPolicy === "unverified_or_latest" ||
+                  customerIntent.cancelIntent !== "none",
+                cart: lastCart, menu: lastMenu, search: lastSearch,
+                errorCode: lastErrorCode, unresolved: recorded.allergy_unresolved, uncertain: !!mutationState.uncertain,
+              }));
             }
             else say(out || "Sorry, I didn't manage to put an answer together. Could you rephrase that?");
             return;
@@ -1944,6 +1972,15 @@ export function genieService(s: Services, provider: Provider) {
               if (key && r.ok) searched.add(key);
             }
 
+            if (hi) {
+              lastErrorCode = r!.ok ? undefined : r!.result?.error?.code;
+              if (r!.ok) {
+                // Use the most recent result when the user asks for a menu after viewing the cart.
+                if (t.name === "add_to_cart") lastCart = r!.result;
+                if (t.name === "search_restaurants" || t.name === "get_menu") lastCart = null;
+                if (t.name === "search_restaurants") lastMenu = null;
+              }
+            }
             if (t.name === "search_restaurants" && r!.ok) { lastSearch = r!.result; if (r!.result.open_restaurants) openList = r!.result; if (r!.result.restaurant_name_not_found) nameUnclear = true; }
             if (t.name === "get_menu" && r!.ok) { lastMenu = r!.result; }
             if (t.name === "view_cart" && r!.ok) { lastCart = r!.result; }
@@ -2005,7 +2042,7 @@ export function genieService(s: Services, provider: Provider) {
         if (committedMutation) {
           if (!messageEmitted) {
             say(
-              committedMutation.kind === "place"
+              hi ? hindiOrder(committedMutation.order) : committedMutation.kind === "place"
                 ? formatPlacedReply(committedMutation.order, { reconciled: Boolean(committedMutation.reconciled) })
                 : formatSingleOrderReply(committedMutation.order, "cancel"),
             );
@@ -2029,7 +2066,8 @@ export function genieService(s: Services, provider: Provider) {
           }
           const recoverable = (isExhausted || a.status >= 500) && !mutationState.uncertain;
           const canRetry = recoverable && !mutatingToolExecuted;
-          added.push({ role: "assistant", text: `(Error: ${userMessage})`, toolCalls: [] });
+          if (hi) userMessage = canRetry ? hindiRetry : hindiUncertain;
+          added.push({ role: "assistant", text: hi ? userMessage : `(Error: ${userMessage})`, toolCalls: [] });
           emit({ type: "error", code: a.code, message: userMessage, recoverable, can_retry: canRetry });
         }
       } finally {
@@ -2067,7 +2105,7 @@ export function genieService(s: Services, provider: Provider) {
           tool_calls: calls,
           model: usedModel,
           provider: usedProvider,
-          ...(failoverUsed ? { failover_used: true, failover_notice: FAILOVER_USER_NOTICE } : {}),
+          ...(failoverUsed ? { failover_used: true, failover_notice: hi ? "आपका अनुरोध जारी रखने के लिए दूसरे मॉडल की मदद ली गई।" : FAILOVER_USER_NOTICE } : {}),
           rejected_drafts,
           repeated_searches: repeats,
         });

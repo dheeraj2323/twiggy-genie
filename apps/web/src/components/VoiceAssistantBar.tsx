@@ -259,7 +259,8 @@ export function VoiceAssistantBar({ voice, disabled }: Props) {
 
           {confirmationHold ? (
             <p className="warn-inline" role="alert">
-              Order confirmation requires your explicit approval — review and tap Send to Genie, or use the Confirm button on the order preview.
+              {voice.speechLang === "hi-IN" ? "ऑर्डर देने से पहले कृपया पूरा विवरण देखकर स्क्रीन पर पुष्टि करें।" :
+                "Order confirmation requires your explicit approval — review and tap Send to Genie, or use the Confirm button on the order preview."}
             </p>
           ) : clarificationPrompt ? (
             <p className="warn-inline" role="alert">

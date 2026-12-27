@@ -32,25 +32,29 @@ export function planStatus(
   scope: StatusScope,
   { recent, active }: { recent: string[]; active: string[] },
   limit: number,
+  hindi = false,
 ): { targets: string[]; intro: string } | null {
   // Keep the existing single-order workflow including unsupported-claim checks.
-  if (scope === "general" && recent.length < 2) return null;
+  if (!hindi && scope === "general" && recent.length < 2) return null;
   if (scope === "both" && active.length > 2) {
-    return { targets: [], intro: "You have " + active.length + " active orders. Which two should I check? You can also ask for all active orders." };
+    return { targets: [], intro: hindi ? "आपके " + active.length + " ऑर्डर चल रहे हैं। आप किन दो की स्थिति जानना चाहेंगे?" : "You have " + active.length + " active orders. Which two should I check? You can also ask for all active orders." };
   }
-  if (!active.length && scope === "active") return { targets: [], intro: "You have no active orders." };
-  if (!recent.length) return { targets: [], intro: "I checked your account and there are no orders on file yet." };
+  if (!active.length && scope === "active") return { targets: [], intro: hindi ? "अभी आपका कोई ऑर्डर चल नहीं रहा है।" : "You have no active orders." };
+  if (!recent.length) return { targets: [], intro: hindi ? "आपके खाते में अभी कोई ऑर्डर नहीं है।" : "I checked your account and there are no orders on file yet." };
   if (scope === "both" && active.length < 2) {
-    return { targets: recent.slice().reverse(), intro: recent.length === 1 ? "I found only one order." : "Here are your two most recent orders." };
+    return { targets: recent.slice().reverse(), intro: hindi ? (recent.length === 1 ? "सिर्फ़ एक ऑर्डर मिला।" : "ये आपके सबसे हाल के दो ऑर्डर हैं।") : recent.length === 1 ? "I found only one order." : "Here are your two most recent orders." };
   }
   if (!active.length) {
     if (scope === "plural" && recent.length === 2) {
-      return { targets: recent.slice().reverse(), intro: "No orders are active. Here are your two most recent orders." };
+      return { targets: recent.slice().reverse(), intro: hindi ? "अभी कोई ऑर्डर नहीं चल रहा है। ये आपके दो सबसे हाल के ऑर्डर हैं।" : "No orders are active. Here are your two most recent orders." };
     }
-    return { targets: recent.slice(0, 1), intro: "No orders are active. Here's your latest order." };
+    return { targets: recent.slice(0, 1), intro: hindi ? "अभी कोई ऑर्डर नहीं चल रहा है। आपका सबसे हाल का ऑर्डर यह है।" : "No orders are active. Here's your latest order." };
   }
   // Oldest first so the legacy singular result is the newest verified order.
   const targets = active.slice(0, limit).reverse();
+  if (hindi) return { targets, intro: active.length > limit
+    ? "आपके " + active.length + " चालू ऑर्डर में से सबसे हाल के " + limit + " की जानकारी यहाँ है।"
+    : active.length === 1 ? "आपका एक ऑर्डर चल रहा है।" : "आपके " + active.length + " ऑर्डर चल रहे हैं।" };
   const intro = active.length > limit ? "Showing the " + limit + " most recent of " + active.length + " active orders."
     : "You have " + active.length + " active " + (active.length === 1 ? "order." : "orders.");
   return { targets, intro };

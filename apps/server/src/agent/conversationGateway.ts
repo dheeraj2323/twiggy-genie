@@ -18,6 +18,7 @@ export interface GatewayTurnRequest {
   text: string;
   liveSessionId?: string;
   voicePreviewTurn?: number | null;
+  replyLanguage?: "en-IN" | "hi-IN" | "kn-IN" | "te-IN";
   emit?: (event: GenieEvent) => void;
 }
 
@@ -329,7 +330,7 @@ export function createConversationGateway(genie: Genie) {
           }
         };
 
-        await genie.chat(req.userId, req.conversationId, req.text, emit, req.voicePreviewTurn);
+        await genie.chat(req.userId, req.conversationId, req.text, emit, req.voicePreviewTurn, req.replyLanguage);
 
         const result: GatewayTurnResult = {
           conversationId: resolvedConvId,

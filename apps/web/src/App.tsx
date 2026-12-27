@@ -63,6 +63,7 @@ import {
   type VoiceSubmissionMeta,
 } from "./lib/useVoiceController.ts";
 import { useUnifiedVoice } from "./lib/useUnifiedVoice.ts";
+import { hindiReview, hindiRetry, hindiUncertain } from "../../shared/hindi.ts";
 import { voiceCheckoutPrompt } from "./lib/voiceCheckout.ts";
 import { useVoiceDictation } from "./lib/useVoiceDictation.ts";
 import { VoiceNavigationCoordinator, type AppSection, type PromptSource } from "./lib/voiceNavigation.ts";
@@ -458,6 +459,8 @@ function Shop({
         ? reqMeta.requestId
         : `txt_${++textReqSeq.current}_${Date.now()}`;
     const voiceSessionId = reqMeta && reqMeta.origin === "voice" ? reqMeta.voiceSessionId : null;
+    const replyLanguage = reqMeta?.origin === "voice" ? reqMeta.replyLanguage : undefined;
+    const hi = replyLanguage === "hi-IN";
     const approval = reqMeta?.origin === "voice" ? reqMeta.voicePreview : undefined;
     if (approval && (approval !== currentVoicePreview || voiceSessionId !== voice.voiceSessionId ||
         !voice.sessionActive || voice.muted || approval.expiresAt <= Date.now())) {
@@ -524,8 +527,8 @@ function Shop({
           }
         } else if (e.type === "preview") {
           if (origin === "voice") {
-            stream.checkout = voiceCheckoutPrompt(e, replyConversation);
-            if (!stream.checkout) replyText = "Please review the complete order on screen and use the confirmation button.";
+            stream.checkout = voiceCheckoutPrompt(e, replyConversation, replyLanguage);
+            if (!stream.checkout) replyText = hi ? hindiReview : "Please review the complete order on screen and use the confirmation button.";
           }
           patch((t) => ({ ...t, preview: e.preview, big: e.big_order_step }));
         } else if (e.type === "order") {
@@ -534,7 +537,7 @@ function Shop({
           updateOrder(e.order);
         } else if (e.type === "error") {
           hadError = true;
-          errorSpeech = e.can_retry ? "I couldn't get an answer right now. Please try again in a moment." : "I couldn't finish that request. " + uncertain;
+          errorSpeech = hi ? (e.can_retry ? hindiRetry : hindiUncertain) : e.can_retry ? "I couldn't get an answer right now. Please try again in a moment." : "I couldn't finish that request. " + uncertain;
           patch((t) => ({ ...t, text: e.message?.trim() || errorSpeech, error: true, retryable: Boolean(e.can_retry), preview: undefined }));
         } else if (e.type === "done") {
           stream.completed = true;
@@ -543,7 +546,7 @@ function Shop({
           }
         }
       },
-      { request_id: requestId, channel: "web_text",
+      { request_id: requestId, channel: "web_text", reply_language: replyLanguage,
         voice_preview_turn: approval === null ? null : approval?.turn },
       );
       if (!hadError && !replyText && fullReply) {
@@ -555,7 +558,7 @@ function Shop({
         hadError = true;
         // The backend may have committed a change. Keep receipts, disarm partial previews and never replay.
         const reason = e instanceof ApiError ? e.message : "I lost the connection to Genie.";
-        errorSpeech = reason + " " + uncertain;
+        errorSpeech = hi ? hindiUncertain : reason + " " + uncertain;
         patch((t) => ({ ...t, text: (t.order && t.text ? t.text + "\n\n" : "") + errorSpeech, error: true, retryable: false, preview: undefined }));
       }
     } finally {

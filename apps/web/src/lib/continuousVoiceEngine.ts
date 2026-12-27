@@ -43,6 +43,7 @@ export interface VoiceSubmissionMeta {
   voiceSessionId: string;
   /** Undefined for manual sends. Automatic speech explicitly carries a preview or null. */
   voicePreview?: VoicePreview | null;
+  replyLanguage?: SpeechLanguage;
 }
 
 export interface AssistantReplyPayload {
@@ -126,9 +127,23 @@ export interface ContinuousVoiceEngineOptions {
   initialSpokenReplyId?: number | null;
 }
 
-function toSpeechLang(lang: VoiceDetectedLanguage, fallback: SpeechLanguage): SpeechLanguage {
+function toSpeechLang(lang: VoiceDetectedLanguage, fallback: SpeechLanguage, text: string): SpeechLanguage {
+  const words = text.trim().toLowerCase().replace(/[.!?।]+$/, "");
+  if (/^(?:please )?(?:speak|reply|respond|answer|switch to)(?: in)? english$|^(?:अंग्रेज़?ी|इंग्लिश) में (?:बोलो|बोलिए|बात करो|जवाब दो)$/.test(words)) return "en-IN";
+  if (/^(?:please )?(?:speak|reply|respond|answer|switch to)(?: in)? hindi$/.test(words)) return "hi-IN";
+  // A short answer, quantity or dish name alone doesn't change the language of a conversation.
+  if (fallback === "hi-IN" && lang === "en-IN" && /^(?:yes|no|okay|ok)(?:,? (?:please|thanks|thank you))?$/.test(words)) return fallback;
+  if (fallback === "hi-IN" && lang === "en-IN" && words.split(/\s+/).length <= 4 &&
+      !/\b(?:english|what|where|when|how|which|why|can|could|would|show|give|find|tell|i|my|please|track|check|cancel|add|remove|change|want|need|recommend|suggest)\b/.test(words)) return fallback;
   if (lang === "en-IN" || lang === "hi-IN" || lang === "kn-IN" || lang === "te-IN") return lang;
   return fallback;
+}
+
+function hindiClarification(reasons: string[]) {
+  if (reasons.includes("CHECKOUT_CONFIRMATION_REQUIRED")) return "ऑर्डर देने से पहले कृपया पूरा विवरण देखकर स्क्रीन पर पुष्टि करें।";
+  if (reasons.includes("AMBIGUOUS_RESTAURANT")) return "कृपया रेस्तराँ का पूरा नाम और उसकी शाखा बताइए।";
+  if (reasons.includes("AMBIGUOUS_DISH")) return "कृपया पकवान का पूरा नाम फिर से बताइए।";
+  return "मुझे साफ़ सुनाई नहीं दिया। कृपया फिर से कहिए।";
 }
 
 export class ContinuousVoiceEngine {
@@ -289,7 +304,9 @@ export class ContinuousVoiceEngine {
       // stopped synchronously. The next cycle must capture fresh audio.
       this.recorder.cancel();
       const reasons = this.snap.validation?.reasons ?? [];
-      const prompt = reasons.includes("AMBIGUOUS_RESTAURANT")
+      const prompt = this.snap.speechLang === "hi-IN"
+        ? hindiClarification(reasons)
+        : reasons.includes("AMBIGUOUS_RESTAURANT")
         ? "Please repeat your request with the full restaurant name and branch."
         : reasons.includes("AMBIGUOUS_DISH")
           ? "Please repeat your request with the full dish name."
@@ -451,6 +468,7 @@ export class ContinuousVoiceEngine {
 
   useEnglishInterpretation(): void {
     if (this.snap.englishText) {
+      this.setSpeechLang("en-IN");
       this.setTranscript(this.snap.englishText);
     }
   }
@@ -493,6 +511,9 @@ export class ContinuousVoiceEngine {
       muted: false,
       autoSpeak: true,
       languageHint: "auto",
+      speechLang: "en-IN",
+      detectedLanguage: "unknown",
+      voiceResolution: this.snap.ttsSupported ? this.speaker.resolveVoice("en-IN") : null,
       error: "",
       recoveryNote: null,
       inactivityRemainingSec: null,
@@ -956,7 +977,7 @@ export class ContinuousVoiceEngine {
 
       const text = res.transcript.trim();
       const detectedLang = res.language?.detected_language ?? res.detected_language;
-      const nextSpeechLang = toSpeechLang(detectedLang, this.snap.speechLang);
+      const nextSpeechLang = toSpeechLang(detectedLang, this.snap.speechLang, text);
       const nextVoiceRes = this.snap.ttsSupported ? this.speaker.resolveVoice(nextSpeechLang) : null;
 
       const validation = res.validation ?? null;
@@ -1014,7 +1035,7 @@ export class ContinuousVoiceEngine {
           voiceResolution: nextVoiceRes,
           languageAnalysis: res.language ?? null,
           validation,
-          clarificationPrompt,
+          clarificationPrompt: nextSpeechLang === "hi-IN" ? hindiClarification(validation?.reasons ?? []) : clarificationPrompt,
           confidence: res.confidence,
           lowConfidence: uncertain,
           confirmationHold: needsConfirmationHold,
@@ -1099,6 +1120,7 @@ export class ContinuousVoiceEngine {
         origin: "voice",
         requestId,
         voiceSessionId: sessionId,
+        replyLanguage: this.snap.speechLang,
         voicePreview,
       });
       this.update({
