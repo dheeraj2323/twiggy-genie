@@ -58,7 +58,7 @@ for (const source of [typed, spoken]) {
   });
   it(source.origin + " offers the full order for an omitted size and never silently cancels other items", async () => {
     const userId = await guest(), { gateway, generate, emit, choices } = offline();
-    const a = await place(userId, "D1897", "D1878");
+    const a = await place(userId, "D1897", "D1889");
     const r = await gateway.processTurn({ ...source, userId, text: named, emit });
     expect(r.replyText).toMatch(/whole order|entire order/i);
     expect(choices()).toEqual([a.order_id]);
@@ -182,6 +182,19 @@ it("keeps a Hindi voice cancellation in review and uses real data without transl
   const result = await gateway.processTurn({ ...spoken, userId, text: "मेरा ऑर्डर रद्द कर दो।", replyLanguage: "hi-IN", emit });
   expect(result.replyText).toContain("रद्द नहीं");
   expect(choices()).toEqual([a.order_id]);
+  expect(cancel).not.toHaveBeenCalled();
+  expect(generate).not.toHaveBeenCalled();
+});
+
+it("matches omitted Combo and Special labels for review, but respects an explicitly named variant", async () => {
+  const userId = await guest(), { gateway, generate, emit, events, choices } = offline();
+  const combo = await place(userId, "D1898"), special = await place(userId, "D1889");
+  const cancel = vi.spyOn(s.orders, "cancel");
+  await gateway.processTurn({ ...typed, userId, text: named, emit });
+  expect(choices().sort()).toEqual([combo.order_id, special.order_id].sort());
+  events.length = 0;
+  await gateway.processTurn({ ...typed, userId, text: named.replace("biryani", "biryani (Combo)"), emit });
+  expect(choices()).toEqual([combo.order_id]);
   expect(cancel).not.toHaveBeenCalled();
   expect(generate).not.toHaveBeenCalled();
 });

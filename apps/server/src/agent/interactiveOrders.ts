@@ -53,7 +53,7 @@ export async function cancellationPlan(
   const matches = (view: { restaurant?: { name?: string } | null; items?: { name: string }[] }) =>
     !named || (normalize(view.restaurant?.name ?? "") === named[2] && view.items?.some(item => {
       const name = normalize(item.name);
-      return name === named[1] || name.replace(/ \((?:small|regular|medium|large)\)$/, "") === named[1];
+      return name === named[1] || name.replace(/ \((?:small|regular|medium|large|special|combo|coastal)\)$/, "") === named[1];
     }));
   const found = snapshots.slice(0, 20).filter(matches);
   if (!found.length) {
