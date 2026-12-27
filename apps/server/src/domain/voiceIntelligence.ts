@@ -3,6 +3,7 @@
 // Never silently replaces an uncertain dish or restaurant with an unrelated item,
 // and never allows spoken "yes" or uncertain transcripts to bypass checkout confirmation.
 import type pg from "pg";
+import { isClearYes } from "../agent/understand.ts";
 import { getProfile } from "./auth.ts";
 import type { LanguageAnalysis } from "./voiceLanguage.ts";
 
@@ -36,6 +37,8 @@ export interface VoiceValidationResult {
   ambiguous_quantity: boolean;
   incomplete_utterance: boolean;
   requires_explicit_confirmation: boolean;
+  /** Explicit clearance for this transcript only, when a preview was present during capture. */
+  preview_non_confirmation?: true;
 }
 
 export interface CatalogueSnapshot {
@@ -43,8 +46,20 @@ export interface CatalogueSnapshot {
   dishes: { id: string; name: string; restaurant_name: string }[];
 }
 
-const TRAILING_INCOMPLETE = /\b(from|at|with|without|under|below|around|for|and|or|to|of|in|get me|order|add|want|need|show me|find)\s*$/i;
-const SINGLE_FILLER = /^(uh+|um+|hmm+|ah+|er+|hello|hi|hey|ok|okay|please|order|add|get|show|find|food|from|two|three|one)$/i;
+const TRAILING_INCOMPLETE = /\b(from|at|with|without|under|below|around|for|and|or|to|of|in|get me|add|want|need|show me|find)$/i;
+const SINGLE_FILLER = /^(uh+|um+|hmm+|ah+|er+|ok|okay|please|order|add|get|show|find|from)$/i;
+
+// A near match to one word in the menu is weak evidence in conversation
+// ("nice" vs "rice", "fries" vs "fried"). Only use it to interrupt a
+// specific item request. Exact matches are still available for every query.
+function requestsSpecificDish(query: string): boolean {
+  if (/\b(?:add|buy|remove|replace|swap|order|bring|give me|get me|i want|i need|i would like|can i get)\s+(?!something\b|anything\b|to\b)/.test(query)) {
+    return true;
+  }
+  // Also protect short bare dish names, including a quantity and no verb.
+  return query.split(" ").length <= 3 &&
+    !/\b(hi|hello|hey|genie|show|find|suggest|recommend|what|where|when|how|check|track|cancel|order|help|thanks|thank)\b/.test(query);
+}
 
 const STOP_WORDS = new Set([
   "i", "want", "need", "order", "get", "me", "show", "find", "please", "from", "at", "in",
@@ -59,7 +74,7 @@ const STOP_WORDS = new Set([
   "three", "four", "five", "bengaluru", "bangalore", "chennai", "delhi", "hyderabad", "mumbai", "pune",
   "regular", "large", "special", "combo", "peanuts", "peanut", "dairy", "gluten", "nuts", "soy", "shellfish",
   "hey", "genie", "jenny", "suggest", "recommend", "available", "right", "nearby", "place", "places",
-  "good", "high", "protein", "desserts", "dessert", "south", "north", "indian", "chinese", "seafood",
+  "good", "nice", "high", "protein", "desserts", "dessert", "south", "north", "indian", "chinese", "seafood",
   "street", "biryanis", "options", "could", "would", "like", "tell", "give", "help", "what", "which",
   "where", "that", "this", "there", "here", "are", "is", "can", "you", "have", "meal", "meals",
 ]);
@@ -75,6 +90,19 @@ function norm(s: string): string {
 
 function baseRestaurantName(name: string): string {
   return norm(name.replace(/\s+\d+$/, ""));
+}
+
+// Compare against the catalogue only. Never rewrite what goes to chat.
+function dishToken(word: string, known: Set<string>): string {
+  if (known.has(word)) return word;
+  if (word.endsWith("ies")) return word.slice(0, -3) + "y";
+  if (word.endsWith("s") && known.has(word.slice(0, -1))) return word.slice(0, -1);
+  return word;
+}
+
+// Two edits on a six-letter word can change the item entirely (burger/butter).
+function maxDishEdits(word: string): number {
+  return word.length >= 7 ? 2 : 1;
 }
 
 export function levenshtein(a: string, b: string): number {
@@ -138,6 +166,7 @@ export function validateVoiceUtterance(input: {
   englishText: string | null;
   language: LanguageAnalysis;
   expectingConfirmation: boolean;
+  providerAffirmative?: boolean;
   catalogue: CatalogueSnapshot;
 }): VoiceValidationResult {
   const original = input.transcript.trim();
@@ -158,8 +187,12 @@ export function validateVoiceUtterance(input: {
     };
   }
 
-  // 1. Checkout confirmation safety — NEVER bypass explicit confirmation via voice
-  if (input.expectingConfirmation) {
+  // 1. Check the exact original that chat would receive using the same approval
+  // grammar as checkout. Translation and provider hints can only add a hold.
+  const holdApproval = input.expectingConfirmation && (
+    !input.language.reliable || input.providerAffirmative === true || isClearYes(original) || isClearYes(analysisText)
+  );
+  if (holdApproval) {
     reasons.push("CHECKOUT_CONFIRMATION_REQUIRED");
     prompts.push("Order confirmation requires your explicit approval — please review your transcript or tap Confirm on the order preview.");
   }
@@ -175,12 +208,13 @@ export function validateVoiceUtterance(input: {
     }
   }
 
-  // 3. Incomplete utterance check (skip for simple short confirmations/greetings only if expecting confirmation)
-  const wordCount = analysisText.split(/\s+/).filter(Boolean).length;
+  // 3. Ignore provider punctuation when detecting a clipped sentence.
+  const phrase = analysisText.replace(/[.!?…]+$/u, "").trim();
+  const wordCount = phrase.split(/\s+/).filter(Boolean).length;
   const incomplete =
-    !input.expectingConfirmation &&
-    ((wordCount <= 1 && SINGLE_FILLER.test(analysisText)) ||
-      (wordCount <= 4 && TRAILING_INCOMPLETE.test(analysisText)));
+    !holdApproval &&
+    ((wordCount <= 1 && SINGLE_FILLER.test(phrase)) ||
+      (wordCount <= 4 && TRAILING_INCOMPLETE.test(phrase)));
   if (incomplete) {
     reasons.push("INCOMPLETE_UTTERANCE");
     prompts.push("It sounds like your request got cut off. Could you say the full dish or restaurant name?");
@@ -260,7 +294,13 @@ export function validateVoiceUtterance(input: {
 
       // Exclude tokens that already matched a restaurant name
       const restWords = new Set(matchedRestaurants.flatMap((r) => norm(r.name).split(" ")));
-      const foodTokens = contentTokens.filter((t) => !restWords.has(t));
+      const allDishWords = new Set<string>();
+      for (const base of uniqueBaseDishes.keys()) {
+        for (const word of base.split(" ")) allDishWords.add(word);
+      }
+      const foodTokens = contentTokens.filter((t) => !restWords.has(t))
+        .map((t) => dishToken(t, allDishWords))
+        .filter((t) => t.length >= 4);
 
       if (foodTokens.length > 0) {
         // First see if any food token is an exact word in a real dish (e.g. "biryani", "dosa", "paneer")
@@ -272,17 +312,16 @@ export function validateVoiceUtterance(input: {
           }
         }
 
-        if (exactTokenDishes.length > 0) {
+        if (!requestsSpecificDish(normQuery)) {
+          matchedDishes.push(...exactTokenDishes.slice(0, 4));
+        } else if (exactTokenDishes.length > 0) {
           // Verify whether another food token looks like a garbled typo of a catalogue word
-          const allDishWords = new Set<string>();
-          for (const base of uniqueBaseDishes.keys()) {
-            for (const w of base.split(" ")) if (w.length >= 4) allDishWords.add(w);
-          }
           const nearTypos: string[] = [];
           for (const ft of foodTokens) {
             if (allDishWords.has(ft)) continue;
             for (const dw of allDishWords) {
-              const maxDist = ft.length >= 6 ? 2 : 1;
+              if (dw.length < 4) continue;
+              const maxDist = maxDishEdits(ft);
               if (Math.abs(ft.length - dw.length) <= maxDist && levenshtein(ft, dw) <= maxDist) {
                 nearTypos.push(dw);
                 break;
@@ -302,7 +341,7 @@ export function validateVoiceUtterance(input: {
             const words = base.split(" ").filter((w) => w.length >= 4);
             let best = 99;
             for (const ft of foodTokens) {
-              const maxDist = ft.length >= 6 ? 2 : 1;
+              const maxDist = maxDishEdits(ft);
               for (const w of words) {
                 if (Math.abs(ft.length - w.length) <= maxDist) {
                   const dist = levenshtein(ft, w);
@@ -337,6 +376,7 @@ export function validateVoiceUtterance(input: {
     matched_restaurants: matchedRestaurants,
     ambiguous_quantity: ambiguousQuantity,
     incomplete_utterance: incomplete,
-    requires_explicit_confirmation: input.expectingConfirmation,
+    requires_explicit_confirmation: holdApproval,
+    ...(input.expectingConfirmation && reasons.length === 0 ? { preview_non_confirmation: true as const } : {}),
   };
 }

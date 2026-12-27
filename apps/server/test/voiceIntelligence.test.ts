@@ -98,6 +98,77 @@ describe("Seeded PostgreSQL Catalogue Voice Entity & Safety Validation", () => {
     await pool.end();
   });
 
+  async function transcribe(text: string, preview = false, intent: "yes" | "none" = "none", english = text, confidence = 0.98) {
+    mockTranscribe.mockResolvedValueOnce({
+      transcript: text, english_text: english, detected_language: "en-IN", confidence, confirm_intent: intent,
+    });
+    const r = await app.inject({
+      method: "POST", url: "/api/voice/transcribe", headers,
+      payload: {
+        audio_base64: SAMPLE_B64, mime_type: "audio/webm", include_intelligence: true, expecting_confirmation: preview,
+      },
+    });
+    expect(r.statusCode).toBe(200);
+    return r.json();
+  }
+
+  it.each([
+    "Hello", "Hi", "Hey!", "I want to order", "What can I order?", "Track my order", "Check my order",
+    "Cancel my order", "Suggest something nice to eat", "Show me fries", "Can I get something nice for lunch?",
+  ])("forwards complete conversational speech unchanged with the full city catalogue — %s", async (text) => {
+    const result = await transcribe(text);
+    expect(result.transcript).toBe(text);
+    expect(result.validation).toMatchObject({ status: "ready", reasons: [], requires_explicit_confirmation: false });
+  });
+
+  it.each(["What is the total?", "Remove the dosa", "No, change the quantity", "Track my order"])(
+    "distinguishes a non-approval during preview — %s", async (text) => {
+      expect((await transcribe(text, true)).validation).toMatchObject({
+        status: "ready", preview_non_confirmation: true, requires_explicit_confirmation: false,
+      });
+    },
+  );
+
+  it.each([
+    "Can I get some fries?", "Add two dosas to my cart", "Order a burger",
+    "I want to order some fries", "Remove the fries",
+  ])("does not mistake plurals or unrelated items for a menu typo — %s", (text) => {
+    const language = analyzeUtteranceLanguage({
+      transcript: text, providerLanguage: "en-IN", providerConfidence: 0.95, lowConfidenceThreshold: 0.65,
+    });
+    const result = validateVoiceUtterance({
+      language, transcript: text, englishText: text, expectingConfirmation: false,
+      catalogue: {
+        restaurants: [],
+        dishes: ["Schezwan Fried Rice", "Mysore Masala Dosa", "Paneer Butter Masala", "Hakka Noodles"].map(
+          (name, i) => ({ id: String(i), name, restaurant_name: "Sample" }),
+        ),
+      },
+    });
+    expect(result.status).toBe("ready");
+    expect(result.matched_dishes.map(d => d.name)).toEqual(text.includes("dosas") ? ["Mysore Masala Dosa"] : []);
+  });
+
+  it.each([
+    ["yes", "none", "please change it"], ["haan", "none", "yes"], ["Okay!", "none", "Okay!"],
+    ["Yes, place the order", "none", "Yes, place the order"], ["go ahead", "yes", "go ahead"],
+    ["sounds fine", "none", "yes"],
+  ] as const)("keeps possible preview approvals behind explicit confirmation — %s", async (text, intent, english) => {
+    const { validation } = await transcribe(text, true, intent, english);
+    expect(validation.requires_explicit_confirmation).toBe(true);
+    expect(validation.reasons).toContain("CHECKOUT_CONFIRMATION_REQUIRED");
+    expect(validation.preview_non_confirmation).not.toBe(true);
+  });
+
+  it("does not clear garbled, cut-off or uncertain speech for automatic submission", async () => {
+    for (const text of ["Order from.", "Add...", "um", "Order panir briyani"]) {
+      expect((await transcribe(text)).validation.status, text).toBe("clarify");
+    }
+    const { validation } = await transcribe("Check my order", true, "none", "Check my order", 0.35);
+    expect(validation.status).toBe("clarify");
+    expect(validation.preview_non_confirmation).not.toBe(true);
+  });
+
   it("validates clear real catalogue dish requests as ready", async () => {
     mockTranscribe.mockResolvedValueOnce({
       transcript: "Order Masala Dosa under 300",

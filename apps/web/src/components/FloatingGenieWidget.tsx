@@ -176,7 +176,7 @@ export function FloatingGenieWidget({
     }
   }, [open, activeDictation.cancel]);
 
-  const isClarifying = voice.state === "transcript_ready" || voice.state === "waiting_for_clarification";
+  const isClarifying = !voice.retryPending && (voice.state === "transcript_ready" || voice.state === "waiting_for_clarification");
 
   // Automatically surface the panel if clarification or a voice error requires user attention
   useEffect(() => {
@@ -596,7 +596,18 @@ export function FloatingGenieWidgetView({
             </div>
           )}
 
-          {sessionActive && isClarifying && (
+          {sessionActive && isClarifying && voice.retryPending && (
+            <div className="fg-info-strip" role="status">
+              <strong>Clarify request</strong> · I’ll listen again automatically. Please repeat your full request.
+              {transcript && (
+                <button type="button" className="btn-outline sm" onClick={() => setTranscript(transcript)}>
+                  Edit transcript
+                </button>
+              )}
+              <button type="button" className="btn-ghost sm" onClick={endSession}>End</button>
+            </div>
+          )}
+          {sessionActive && isClarifying && !voice.retryPending && (
             <div className="fg-clarify-box" role="region" aria-label="Clarify voice request">
               <div className="voice-transcript-head">
                 <strong>Clarify request</strong>

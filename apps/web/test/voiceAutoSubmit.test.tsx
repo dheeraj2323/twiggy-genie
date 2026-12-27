@@ -4,6 +4,7 @@
 // and strict voice/text isolation.
 import { renderToStaticMarkup } from "react-dom/server";
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { validateVoiceUtterance } from "../../server/src/domain/voiceIntelligence.ts";
 import { FloatingGenieWidgetView } from "../src/components/FloatingGenieWidget.tsx";
 import { VoiceAssistantBar, type VoiceController } from "../src/components/VoiceAssistantBar.tsx";
 import {
@@ -197,6 +198,149 @@ async function speakUtterance(h: ReturnType<typeof makeHarness>) {
 
 afterEach(() => {
   vi.useRealTimers();
+});
+
+describe("Hands-free transcript handoff", () => {
+  function setup(transcribeFn: () => Promise<VoiceTranscribeResult>) {
+    vi.useFakeTimers();
+    const h = makeHarness();
+    const submit = vi.fn(async (_text: string, _meta: VoiceSubmissionMeta) => {});
+    const engine = new ContinuousVoiceEngine({
+      recorder: h.recorder, speaker: h.speaker, transcribeFn, onSubmitTranscript: submit,
+    });
+    return { h, engine, submit };
+  }
+
+  it("uses real validation across consecutive turns, clears preview questions and holds an actual approval", async () => {
+    const phrases = ["Hello", "Suggest something nice to eat", "Track my order", "What is the total?", "yes"];
+    let i = 0;
+    const { h, engine, submit } = setup(async () => {
+      const res = readyTranscribe(phrases[i]);
+      res.validation = validateVoiceUtterance({
+        transcript: res.transcript, englishText: res.english_text, language: res.language!,
+        expectingConfirmation: i >= 3, catalogue: {
+          restaurants: [], dishes: [{ id: "1", name: "Lemon Rice", restaurant_name: "Sample" }],
+        },
+      });
+      return res;
+    });
+    const states: string[] = [];
+    engine.subscribe(() => states.push(engine.getSnapshot().state));
+    await engine.startSession();
+    for (; i < 4; i++) {
+      engine.setExternalContext({ chatBusy: false, expectingConfirmation: i >= 3 });
+      await speakUtterance(h);
+      expect(submit).toHaveBeenCalledTimes(i + 1);
+      const [text, meta] = submit.mock.calls[i];
+      expect(text).toBe(phrases[i]);
+      expect(meta.origin).toBe("voice");
+      engine.handleAssistantReply({ ...meta, id: i + 1, text: "Here you go." });
+      h.utterances[i].onend?.();
+      await vi.advanceTimersByTimeAsync(350);
+      expect(engine.getSnapshot().state).toBe("listening");
+    }
+    expect(states).not.toContain("transcript_ready");
+    expect(states).not.toContain("waiting_for_clarification");
+    await speakUtterance(h);
+    await vi.advanceTimersByTimeAsync(5000);
+    expect(submit).toHaveBeenCalledTimes(4);
+    expect(engine.getSnapshot().confirmationHold).toBe(true);
+    expect(h.maxConcurrentStreams()).toBe(1);
+    engine.dispose();
+  });
+
+  it.each(["missing clearance", "new preview", "provider affirmative"])("keeps a preview held on %s", async (scenario) => {
+    const { h, engine, submit } = setup(async () => {
+      const response = readyTranscribe("yes");
+      if (scenario === "new preview") engine.setExternalContext({ chatBusy: false, expectingConfirmation: true });
+      if (scenario === "provider affirmative") {
+        response.validation!.preview_non_confirmation = true;
+        response.confirm_intent = "yes";
+      }
+      return response;
+    });
+    engine.setExternalContext({ chatBusy: false, expectingConfirmation: scenario !== "new preview" });
+    await engine.startSession();
+    await speakUtterance(h);
+    await vi.advanceTimersByTimeAsync(5000);
+    expect(submit).not.toHaveBeenCalled();
+    expect(engine.getSnapshot().confirmationHold).toBe(true);
+    expect(h.utterances).toHaveLength(0);
+    engine.dispose();
+  });
+
+  it("only uses a fresh recording after a dish clarification and restores the inactivity timeout", async () => {
+    const res = readyTranscribe("Order panir briyani");
+    res.validation = { ...res.validation!, status: "clarify", reasons: ["AMBIGUOUS_DISH"] };
+    const { h, engine, submit } = setup(async () => res);
+    await engine.startSession();
+    await speakUtterance(h);
+    expect(engine.getSnapshot().state).toBe("waiting_for_clarification");
+    await vi.advanceTimersByTimeAsync(3000);
+    expect(h.utterances[0].text).toContain("full dish name");
+    h.utterances[0].onend?.();
+    await vi.advanceTimersByTimeAsync(350);
+    expect(engine.getSnapshot().state).toBe("listening");
+    expect(h.liveStreams()).toBe(1);
+    await vi.advanceTimersByTimeAsync(20000);
+    expect(engine.getSnapshot().inactivityNotice).toBe(VOICE_INACTIVITY_ENDED_MESSAGE);
+    expect(h.liveStreams()).toBe(0);
+    expect(submit).not.toHaveBeenCalled();
+    engine.dispose();
+  });
+
+  it("asks once for a fresh utterance without reading or sending uncertain words, then forwards only the clear repeat", async () => {
+    let attempt = 0;
+    const { h, engine, submit } = setup(async () =>
+      attempt++ === 0 ? readyTranscribe("mumbled words", 0.4) : readyTranscribe("Find a dosa place"));
+    await engine.startSession();
+    await speakUtterance(h);
+    expect(renderToStaticMarkup(<VoiceAssistantBar voice={toMockController(engine)} />)).not.toContain("Send to Genie");
+    await vi.advanceTimersByTimeAsync(3000);
+    expect(submit).not.toHaveBeenCalled();
+    expect(h.liveStreams()).toBe(0);
+    expect(h.utterances).toHaveLength(1);
+    expect(h.utterances[0].text).not.toContain("mumbled words");
+    h.utterances[0].onend?.();
+    await vi.advanceTimersByTimeAsync(350);
+    expect(engine.getSnapshot().state).toBe("listening");
+    await speakUtterance(h);
+    expect(submit).toHaveBeenCalledTimes(1);
+    expect(submit.mock.calls[0][0]).toBe("Find a dosa place");
+    engine.dispose();
+  });
+
+  it.each(["end", "mute", "edit", "busy"])("cancels a pending voice retry on %s", async (action) => {
+    const { h, engine, submit } = setup(async () => readyTranscribe("uncertain", 0.35));
+    await engine.startSession();
+    await speakUtterance(h);
+    if (action === "end") engine.endSession();
+    if (action === "mute") await engine.toggleMute();
+    if (action === "edit") engine.setTranscript("Edited manually");
+    if (action === "busy") engine.setExternalContext({ chatBusy: true, expectingConfirmation: false });
+    await vi.advanceTimersByTimeAsync(5000);
+    expect(h.utterances).toHaveLength(0);
+    expect(h.liveStreams()).toBe(0);
+    expect(submit).not.toHaveBeenCalled();
+    engine.dispose();
+  });
+
+  it("falls back to editing after a second unclear utterance instead of looping", async () => {
+    const { h, engine, submit } = setup(async () => readyTranscribe("uncertain", 0.3));
+    await engine.startSession();
+    engine.setAutoSpeak(false);
+    await speakUtterance(h);
+    await vi.advanceTimersByTimeAsync(3000);
+    expect(engine.getSnapshot().state).toBe("listening");
+    await speakUtterance(h);
+    await vi.advanceTimersByTimeAsync(5000);
+    expect(engine.getSnapshot().state).toBe("transcript_ready");
+    expect(renderToStaticMarkup(<VoiceAssistantBar voice={toMockController(engine)} />)).toContain("Send to Genie");
+    expect(submit).not.toHaveBeenCalled();
+    expect(h.utterances).toHaveLength(0);
+    expect(h.liveStreams()).toBe(0);
+    engine.dispose();
+  });
 });
 
 describe("Automatic Submission of Valid Voice Utterances (Items 1–20)", () => {

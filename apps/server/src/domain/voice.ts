@@ -294,6 +294,7 @@ export function voiceService(
           englishText,
           language: langAnalysis,
           expectingConfirmation: Boolean(input.expecting_confirmation),
+          providerAffirmative: raw.confirm_intent === "yes",
           catalogue,
         });
       }

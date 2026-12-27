@@ -96,6 +96,7 @@ export function VoiceAssistantBar({ voice, disabled }: Props) {
     if (isSpeaking) return { cls: "speak", label: "Genie speaking", detail: isLiveMode ? "Genie is speaking via live audio. Speak naturally or tap Interrupt to barge in." : "Genie is speaking (microphone paused to prevent echo). Press Space or Interrupt to speak." };
     if (isInterrupted) return { cls: "warn", label: "Interrupted", detail: "Interrupted — resuming listening…" };
     if (isRecovering) return { cls: "warn", label: isLiveMode ? "Reconnecting" : "Recovering", detail: recoveryNote ?? "Recovering voice connection…" };
+    if (isReviewing && voice.retryPending) return { cls: "warn", label: "Clarify your request", detail: "I’ll listen again automatically. Please repeat your full request." };
     if (isReviewing) return { cls: "warn", label: "Understanding", detail: clarificationPrompt ?? "Please review your request before sending." };
     if (state === "error") return { cls: "err", label: "Error", detail: error || "Voice session encountered an error." };
     return { cls: "ok", label: "Listening", detail: "Voice assistant ready." };
@@ -213,7 +214,7 @@ export function VoiceAssistantBar({ voice, disabled }: Props) {
       )}
 
       {/* Clean calm live status bar during active session */}
-      {sessionActive && statusInfo && !isReviewing && state !== "error" && (
+      {sessionActive && statusInfo && (!isReviewing || voice.retryPending) && state !== "error" && (
         <div className="voice-live-panel" role="status" aria-live="polite">
           <span
             className={isRecording ? "rec-dot" : isSpeaking ? "speak-dot" : "listen-dot"}
@@ -232,7 +233,12 @@ export function VoiceAssistantBar({ voice, disabled }: Props) {
       )}
 
       {/* Clarification / Confidence / Checkout Confirmation Safety Panel */}
-      {isReviewing && (
+      {isReviewing && voice.retryPending && transcript && (
+        <button type="button" className="btn-outline sm" onClick={() => setTranscript(transcript)}>
+          Edit transcript
+        </button>
+      )}
+      {isReviewing && !voice.retryPending && (
         <div className="voice-transcript-box" role="region" aria-label="Review voice transcript">
           <div className="voice-transcript-head">
             <div className="voice-transcript-meta">

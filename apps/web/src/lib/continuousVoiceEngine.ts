@@ -87,6 +87,7 @@ export interface VoiceSnapshot {
   languageAnalysis: VoiceLanguageAnalysis | null;
   validation: VoiceValidationResult | null;
   clarificationPrompt: string | null;
+  retryPending?: boolean;
   confidence: number | null;
   lowConfidence: boolean;
   confirmationHold: boolean;
@@ -168,6 +169,7 @@ export class ContinuousVoiceEngine {
   private expectingConfirmation = false;
   private replyArrivedForTurn = false;
   private recoveryAttempts = 0;
+  private voiceRetryUsed = false;
 
   private snap: VoiceSnapshot;
 
@@ -261,6 +263,40 @@ export class ContinuousVoiceEngine {
       clearTimeout(this.relistenTimer);
       this.relistenTimer = null;
     }
+    if (this.snap.retryPending) this.update({ retryPending: false });
+  }
+
+  // One fresh recording, never a retry of a chat request. Leave time to choose
+  // manual editing and fall back to it if the repeat is also unclear.
+  private scheduleClarification(mySeq: number): void {
+    this.clearRelistenTimer();
+    this.relistenTimer = setTimeout(() => {
+      this.relistenTimer = null;
+      if (mySeq !== this.sessionSeq || !this.snap.retryPending) return;
+      if (!this.snap.sessionActive || this.snap.muted || this.chatBusy || this.expectingConfirmation ||
+          this.speaker.isSpeaking() || this.submittingLock || this.transcribingLock) {
+        this.update({ retryPending: false });
+        return;
+      }
+      this.voiceRetryUsed = true;
+      // Release the previous clip as on manual resume, even if recording
+      // stopped synchronously. The next cycle must capture fresh audio.
+      this.recorder.cancel();
+      const reasons = this.snap.validation?.reasons ?? [];
+      const prompt = reasons.includes("AMBIGUOUS_RESTAURANT")
+        ? "Please repeat your request with the full restaurant name and branch."
+        : reasons.includes("AMBIGUOUS_DISH")
+          ? "Please repeat your request with the full dish name."
+          : "I didn't catch that. Please say your request again.";
+      this.update({ retryPending: false, state: "idle", transcript: "", englishText: null,
+        clarificationPrompt: null, validation: null, confidence: null, lowConfidence: false });
+      if (this.snap.autoSpeak && this.snap.ttsSupported) {
+        this.speakText(prompt);
+      } else {
+        this.armInactivityOnNextListen = true;
+        this.scheduleRelisten(mySeq);
+      }
+    }, 1800);
   }
 
   private clearRecoveryTimer(): void {
@@ -352,6 +388,7 @@ export class ContinuousVoiceEngine {
     const prevBusy = this.chatBusy;
     this.chatBusy = ctx.chatBusy;
     this.expectingConfirmation = ctx.expectingConfirmation;
+    if (this.snap.retryPending && (ctx.chatBusy || ctx.expectingConfirmation)) this.clearRelistenTimer();
     this.activeToolsBusy = Boolean(ctx.activeToolsBusy);
     if (ctx.onSubmitTranscript) this.onSubmitTranscript = ctx.onSubmitTranscript;
 
@@ -399,12 +436,13 @@ export class ContinuousVoiceEngine {
   }
 
   setTranscript(text: string): void {
+    if (this.snap.retryPending) this.clearRelistenTimer();
     this.update({ transcript: text });
   }
 
   useEnglishInterpretation(): void {
     if (this.snap.englishText) {
-      this.update({ transcript: this.snap.englishText });
+      this.setTranscript(this.snap.englishText);
     }
   }
 
@@ -422,6 +460,7 @@ export class ContinuousVoiceEngine {
     const mySeq = this.sessionSeq;
     const newSessionId = `vs_${++this.sessionIdCounter}_${Date.now()}`;
     this.voiceSessionId = newSessionId;
+    this.voiceRetryUsed = false;
     this.activeVoiceRequestId = null;
     this.speakingRequestId = null;
     this.recoveryAttempts = 0;
@@ -543,6 +582,7 @@ export class ContinuousVoiceEngine {
 
   async resumeListening(): Promise<void> {
     if (!this.snap.sessionActive || this.snap.muted || this.chatBusy) return;
+    this.voiceRetryUsed = false;
     const mySeq = ++this.sessionSeq;
     this.clearRelistenTimer();
     this.clearRecoveryTimer();
@@ -879,6 +919,7 @@ export class ContinuousVoiceEngine {
     }, this.transcribeTimeoutMs);
 
     this.metrics.markTranscribeStart();
+    const previewAtRequest = this.expectingConfirmation;
 
     try {
       const res: VoiceTranscribeResult = await this.transcribeFn(
@@ -886,7 +927,7 @@ export class ContinuousVoiceEngine {
           audio_base64: clip.audioBase64,
           mime_type: clip.mimeType,
           language_hint: this.snap.languageHint,
-          expecting_confirmation: this.expectingConfirmation,
+          expecting_confirmation: previewAtRequest,
           include_intelligence: true,
         },
         ac.signal,
@@ -906,7 +947,15 @@ export class ContinuousVoiceEngine {
       const nextVoiceRes = this.snap.ttsSupported ? this.speaker.resolveVoice(nextSpeechLang) : null;
 
       const validation = res.validation ?? null;
-      const needsConfirmationHold = autoSubmitEligible && (this.expectingConfirmation || Boolean(validation?.requires_explicit_confirmation));
+      // Only a positive server check on this exact turn can clear a preview.
+      // Missing metadata, an in-flight preview change or an affirmative stays held.
+      const previewCleared = previewAtRequest && this.expectingConfirmation &&
+        validation?.status === "ready" && validation.preview_non_confirmation === true &&
+        res.confirm_intent !== "yes";
+      const needsConfirmationHold = autoSubmitEligible && (
+        Boolean(validation?.requires_explicit_confirmation) ||
+        ((previewAtRequest || this.expectingConfirmation) && !previewCleared)
+      );
       const belowConfidenceThreshold =
         typeof res.confidence === "number" && Number.isFinite(res.confidence) && res.confidence < this.lowConfidenceThreshold;
       const uncertain = res.low_confidence || belowConfidenceThreshold || !text || (res.language ? !res.language.reliable : false);
@@ -931,8 +980,12 @@ export class ContinuousVoiceEngine {
           ? "waiting_for_clarification"
           : "transcript_ready";
 
+        const retryPending = autoSubmitEligible && this.snap.sessionActive && !this.snap.muted && !this.chatBusy &&
+          !needsConfirmationHold && !this.voiceRetryUsed && mySeq === this.sessionSeq;
+        if (retryPending) this.scheduleClarification(mySeq);
         this.metrics.commitWithoutTts();
         this.update({
+          retryPending,
           transcript: res.transcript,
           englishText: res.english_text,
           detectedLanguage: detectedLang,
@@ -942,7 +995,7 @@ export class ContinuousVoiceEngine {
           validation,
           clarificationPrompt,
           confidence: res.confidence,
-          lowConfidence: res.low_confidence || !text,
+          lowConfidence: uncertain,
           confirmationHold: needsConfirmationHold,
           error: "",
           state: holdState,
@@ -995,6 +1048,7 @@ export class ContinuousVoiceEngine {
     if (!finalText || this.submittingLock || this.chatBusy) return;
 
     this.submittingLock = true;
+    this.voiceRetryUsed = false;
     this.replyArrivedForTurn = false;
     this.armInactivityOnNextListen = false;
     this.clearRelistenTimer();

@@ -355,6 +355,7 @@ export interface VoiceValidationResult {
   ambiguous_quantity: boolean;
   incomplete_utterance: boolean;
   requires_explicit_confirmation: boolean;
+  preview_non_confirmation?: true;
 }
 
 export interface VoiceTranscribeResult {
