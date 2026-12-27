@@ -1,5 +1,6 @@
 // Gemini via the Interactions API in stateless mode: the full history is sent each time and nothing is stored by the provider.
 import { GoogleGenAI } from "@google/genai";
+import { setTimeout as delay } from "node:timers/promises";
 import { isDailyQuota, providerError, type Message, type Provider, type ToolCall } from "./provider.ts";
 
 export function toSteps(messages: Message[]): any[] {
@@ -21,7 +22,7 @@ export function geminiProvider(
   const maxRetries = opts.maxRetries ?? 2;
   return {
     name: "gemini", model,
-    async generate({ system, messages, tools }) {
+    async generate({ system, messages, tools, signal }) {
       const body: any = {
         model, store: false, system_instruction: system, input: toSteps(messages),
         ...(tools.length ? { tools: tools.map((t) => ({ type: "function", name: t.name, description: t.description, parameters: t.inputSchema })) } : {}),
@@ -29,7 +30,10 @@ export function geminiProvider(
       let waitMs = 0;
       for (let attempt = 0; ; attempt++) {
         try {
-          const r: any = await client.interactions.create(body, { timeout: 60_000, maxRetries: 0 } as any);
+          signal?.throwIfAborted();
+          const r: any = await client.interactions.create(body, {
+            timeout_ms: 10_000, retries: { strategy: "none" }, fetch_options: { signal },
+          });
           if (r.status === "failed" || r.status === "cancelled") {
             const errJson = JSON.stringify(r.errors ?? "");
             if (/SAFETY|PROHIBITED_CONTENT|BLOCKLIST/i.test(errJson)) {
@@ -42,13 +46,14 @@ export function geminiProvider(
           const text = steps.filter((s) => s.type === "model_output").flatMap((s) => s.content ?? []).filter((c: any) => c.type === "text").map((c: any) => c.text).join("").trim();
           return { waitMs, text, toolCalls, raw: { provider: "gemini", model, data: steps }, usage: { input: r.usage?.total_input_tokens ?? 0, output: (r.usage?.total_output_tokens ?? 0) + (r.usage?.total_thought_tokens ?? 0) } };
         } catch (e: any) {
+          signal?.throwIfAborted();
           const status = Number(e?.status ?? e?.statusCode ?? 0);
           const isSafety = String(e?.finishReason ?? e?.blockReason ?? "").toUpperCase() === "SAFETY";
           if (!isSafety && attempt < maxRetries && !isDailyQuota(e) && (status === 429 || status >= 500 || !status)) {
             // Honour the server's own "retry in Ns" when it gives one, up to a minute.
             const asked = Number(/retry in (\d+(?:\.\d+)?)s/i.exec(String(e?.message))?.[1] ?? 0) * 1000;
             const ms = asked ? Math.min(asked + 1000, 61_000) : 1500 * 3 ** attempt;
-            waitMs += ms; await new Promise((r) => setTimeout(r, ms)); continue;
+            waitMs += ms; await delay(ms, undefined, { signal }); continue;
           }
           throw providerError("gemini", e);
         }

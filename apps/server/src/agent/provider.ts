@@ -1,4 +1,5 @@
 // Provider-neutral model interface. Agent logic depends only on this file.
+import { setTimeout as delay } from "node:timers/promises";
 import { hasProviderCredential, requiredKeyForProvider, resolveProviderChain, type Config, type ProviderKind } from "../config.ts";
 import { AppError } from "../errors.ts";
 import { safeHttpStatus, safeProviderName } from "../logging.ts";
@@ -25,6 +26,7 @@ export type Message =
   | { role: "tool"; results: ToolResult[] };
 export interface Usage { input: number; output: number }
 export interface GenerateRequest {
+  signal?: AbortSignal;
   system: string;
   messages: Message[];
   tools: ToolSpec[];
@@ -48,7 +50,8 @@ export function paced(p: Provider, rpm: number, windowMs = 60_000): Provider {
   let next = 0;
   return { ...p, async generate(r) {
     const now = Date.now(), at = Math.max(now, next); next = at + windowMs / rpm;
-    if (at > now) await new Promise((ok) => setTimeout(ok, at - now));
+    if (at > now) await delay(at - now, undefined, { signal: r.signal });
+    r.signal?.throwIfAborted();
     const reply = await p.generate(r);
     return { ...reply, waitMs: (reply.waitMs ?? 0) + at - now };
   } };

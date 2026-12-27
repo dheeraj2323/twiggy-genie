@@ -228,10 +228,12 @@ export function scoreDish(
   } else {
     hardChecks.push({
       key: "diet",
-      label: `Diet (${DIET_NAMES[req.hard.diet]})`,
+      label: req.hard.diet === "nonveg" ? "Diet compatibility" : `Diet (${DIET_NAMES[req.hard.diet]})`,
       category: "hard",
       status: "match",
-      detail: `Fits ${DIET_NAMES[req.hard.diet]} requirement`,
+      detail: req.hard.diet === "nonveg"
+        ? ({ veg: "Vegetarian dish", egg: "Contains egg", nonveg: "Non-vegetarian dish" }[dish.veg_type])
+        : `Fits ${DIET_NAMES[req.hard.diet]} requirement`,
     });
   }
 

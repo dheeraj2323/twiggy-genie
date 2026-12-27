@@ -5,6 +5,7 @@ import type pg from "pg";
 import { z } from "zod";
 import { classifyProviderError, type ProviderHealthManager } from "../agent/failover.ts";
 import { providerError } from "../agent/provider.ts";
+import { withinModelDeadline } from "../agent/modelDeadline.ts";
 import { resolveProviderChain, type Config } from "../config.ts";
 import { AppError } from "../errors.ts";
 import {
@@ -186,6 +187,8 @@ export function geminiVoiceTranscriber(
       const models = resolveGeminiModels();
       const cooldownMs = cfg.AI_PROVIDER_COOLDOWN_MS ?? 900_000;
       let lastErr: unknown = null;
+      const deadline = performance.now() + 17_000; // Leave room inside the browser's 20s transcription timeout.
+      const client = cachedClient;
 
       for (let i = 0; i < models.length; i++) {
         const model = models[i];
@@ -194,7 +197,7 @@ export function geminiVoiceTranscriber(
           continue;
         }
         try {
-          const res = await cachedClient.models.generateContent({
+          const res = await withinModelDeadline(deadline - performance.now(), (signal) => client.models.generateContent({
             model,
             contents: [
               {
@@ -206,10 +209,12 @@ export function geminiVoiceTranscriber(
               },
             ],
             config: {
+              abortSignal: signal,
+              httpOptions: { timeout: 8_000 },
               responseMimeType: "application/json",
               temperature: 0,
             },
-          });
+          }));
           const text = typeof res.text === "string" ? res.text : "";
           if (!text.trim()) {
             throw new AppError("TRANSCRIPTION_FAILED", "No speech could be transcribed. Please try speaking again.", 502);

@@ -287,7 +287,7 @@ describe("Hands-free transcript handoff", () => {
     engine.dispose();
   });
 
-  it.each(["interrupted", "cancelled", "expired", "replaced", "low confidence", "contradiction", "question", "modification", "unrelated affirmative"])(
+  it.each(["interrupted", "cancelled", "stalled", "expired", "replaced", "low confidence", "contradiction", "question", "modification", "unrelated affirmative"])(
     "does not automatically approve an order on %s", async (scenario) => {
       const text = scenario === "question" ? "Yes?" : scenario === "modification" ? "Yes but add fries"
         : scenario === "unrelated affirmative" ? "Okay" : "Yes";
@@ -302,6 +302,10 @@ describe("Hands-free transcript handoff", () => {
       engine.handleAssistantReply({ ...submit.mock.calls[0][1], id: 1, ...prompt });
       if (scenario === "interrupted") await engine.interruptGenie();
       else if (scenario === "cancelled") h.utterances[0].onerror?.({ error: "canceled" });
+      else if (scenario === "stalled") {
+        await vi.advanceTimersByTimeAsync(50_000);
+        h.utterances[0].onend?.(); // a stale end must never arm checkout
+      }
       else h.utterances[0].onend?.();
       await vi.advanceTimersByTimeAsync(350);
       if (scenario === "replaced") engine.setExternalContext({ ...context, currentVoicePreview: orderPrompt(2).preview });

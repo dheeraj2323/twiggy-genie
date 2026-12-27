@@ -62,6 +62,13 @@ test("staging startup, assets, guest session, text, voice and MCP", async (t) =>
   const js = html.body.match(/src="(\/assets\/[^"]+\.js)"/)[1];
   assert.equal((await request(js)).statusCode,401);
   assert.equal((await request(js,stage)).statusCode,200);
+  for (const dish of ["lemon-rice", "chettinad-chicken", "mysore-masala-dosa"]) {
+    const photo = "/images/dishes/" + dish + ".jpg";
+    assert.equal((await request(photo)).statusCode, 401);
+    const image = await request(photo, stage);
+    assert.equal(image.statusCode, 200);
+    assert.match(image.headers["content-type"], /^image\/jpeg/);
+  }
   assert.equal((await request("/group/sample",stage)).statusCode,200);
   assert.equal((await request("/api/profile",stage)).statusCode,401);
   const guest = {city:"Delhi",diet:"veg",allergens:["peanut"]};

@@ -261,8 +261,8 @@ describe("Homepage Floating Genie Widget & Realistic Imagery", () => {
     expect(cuisineImage("Seafood")).toBe("/images/seafood.jpg");
     expect(cuisineImage("Healthy")).toBe("/images/healthy.jpg");
     expect(cuisineImage("Desserts")).toBe("/images/desserts.jpg");
-    expect(dishImage("Gulab Jamun")).toBe("/images/desserts.jpg");
-    expect(dishImage("Masala Dosa (Regular)")).toBe("/images/south_indian.jpg");
+    expect(dishImage("Gulab Jamun")).toBe("/images/dishes/gulab-jamun.jpg");
+    expect(dishImage("Masala Dosa (Regular)")).toBe("/images/dishes/masala-dosa.jpg");
   });
 
   it("renders Floating Genie mini-chat with Open full Genie and microphone voice trigger and wires both cleanly", () => {

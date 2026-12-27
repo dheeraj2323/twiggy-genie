@@ -11,7 +11,9 @@ import { safeAppErrorCode, safeHttpStatus } from "../logging.ts";
 import { connectLocal, toolList } from "../mcp.ts";
 import { tools as mcpTools } from "../schemas.ts";
 import type { Services } from "../services.ts";
-import type { Message, Provider, ToolResult, Usage } from "./provider.ts";
+import type { Message, Provider, Reply, ToolResult, Usage } from "./provider.ts";
+import { relativeOrderIndex } from "./relativeOrder.ts";
+import { TURN_MODEL_MS, withinModelDeadline } from "./modelDeadline.ts";
 import { ProviderChainExhaustedError } from "./failover.ts";
 import { checkReply, collectEvidence, fallbackReply, openListText, vocabulary as makeVocabulary, type OpenList, type Vocabulary } from "./grounding.ts";
 import {
@@ -948,6 +950,7 @@ export function genieService(s: Services, provider: Provider) {
         const pending = capturedPending;
         st.pending = undefined;
         const customerIntent = analyzeOrderIntent(text);
+        const relative = relativeOrderIndex(text);
         const untrackedDeclared = [...new Set([...st.avoid, ...recorded.untracked_allergens])].filter(
           (a) => !LABELLED_ALLERGENS.includes(a),
         );
@@ -1036,7 +1039,7 @@ export function genieService(s: Services, provider: Provider) {
           customerIntent.trackExplicitIds.length === 0 &&
           customerIntent.trackInvalidRefs.length === 0 &&
           customerIntent.cancelIntent === "none" &&
-          (customerIntent.readPolicy === "unverified_or_latest" ||
+          (relative !== null || customerIntent.readPolicy === "unverified_or_latest" ||
             customerIntent.asksOrderStatus ||
             customerIntent.asksAboutPronounStatus)
         ) {
@@ -1047,12 +1050,54 @@ export function genieService(s: Services, provider: Provider) {
           }
           if (rec.status === "committed") {
             await persistUnverifiedRef(undefined);
-            orderLedger.recordTrackSuccess(rec.order);
-            say(formatPlacedReply(rec.order, { reconciled: true }));
-            emitOrderOnce(rec.order);
+            // A specifically requested position must still be resolved against
+            // all owned orders. The recovered order may occupy a different slot.
+            if (relative === null) {
+              orderLedger.recordTrackSuccess(rec.order);
+              say(formatPlacedReply(rec.order, { reconciled: true }));
+              emitOrderOnce(rec.order);
+              return;
+            }
+          } else {
+            say("I couldn't verify whether your recent order went through. Please check Orders before trying again to avoid a duplicate.");
             return;
           }
-          say("I couldn't verify whether your recent order went through. Please check Orders before trying again to avoid a duplicate.");
+        }
+
+        if (relative !== null) {
+          if (st.unverifiedPlacement) {
+            say("I couldn't verify your recent order. Please check Orders before trying again.");
+            return;
+          }
+          // Resolve against one owned snapshot. Never let a missing or ambiguous
+          // predecessor fall through to an unqualified latest-order lookup.
+          const orders = await s.orders.listSnapshots(userId, relative + 2);
+          if (!(await ownsLease())) {
+            abortLeaseLost("Your conversation moved on before I could check that order.");
+            return;
+          }
+          const target = orders[relative];
+          if (!target) {
+            say(orders.length ? "I can see only one order. There isn't an earlier one. Would you like the status of your latest order?" : "I couldn't find any orders on your account.");
+            return;
+          }
+          if (!isVerifiedOrderView(target) || !Number.isFinite(Date.parse(target.placed_at)) ||
+              orders.some((o, i) => i !== relative && o.placed_at === target.placed_at)) {
+            say("I can't tell which order you mean. Please share the order ID from Orders.");
+            return;
+          }
+          const tracked = await call("track_order", { order_id: target.order_id });
+          if (!(await ownsLease()) || tracked.result?.error?.code === "CONVERSATION_LEASE_LOST") {
+            abortLeaseLost("Your conversation moved on before I could check that order.");
+            return;
+          }
+          if (!tracked.ok || !isVerifiedOrderView(tracked.result) || tracked.result.order_id !== target.order_id) {
+            say("I couldn't verify that order's status. Please check Orders or ask with its exact order ID.");
+            return;
+          }
+          const intro = relative ? "Here's the order just before your latest one. " : "Here's your latest order. ";
+          say(intro + formatSingleOrderReply(tracked.result, "track"));
+          emitOrderOnce(tracked.result);
           return;
         }
 
@@ -1471,20 +1516,32 @@ export function genieService(s: Services, provider: Provider) {
           }
         };
 
+        const modelDeadline = performance.now() + TURN_MODEL_MS;
         for (;;) {
           const canCall = calls + repeats < MAX_TOOL_CALLS, offered = repeats < MAX_REPEATS ? modelTools : modelTools.filter((t) => t.name !== "search_restaurants");
-          const reply = await provider.generate({
-            system: canCall ? system : `${system}\n\nYou have used all tool calls for this turn. Answer now with what you know.`,
-            messages: [...recent, ...added, ...fixes],
-            tools: canCall ? offered : [],
-            context: { toolsAlreadyExecuted: calls > 0 },
-          });
+          let reply: Reply;
+          try {
+            reply = await withinModelDeadline(modelDeadline - performance.now(), (signal) => provider.generate({
+              signal,
+              system: canCall ? system : `${system}\n\nYou have used all tool calls for this turn. Answer now with what you know.`,
+              messages: [...recent, ...added, ...fixes],
+              tools: canCall ? offered : [],
+              context: { toolsAlreadyExecuted: calls > 0 },
+            }));
+          } catch (err) {
+            const canRead = customerIntent.readPolicy === "explicit_ids" || customerIntent.readPolicy === "unverified_or_latest";
+            if (!(err instanceof AppError) || !["LLM_UNAVAILABLE", "LLM_RATE_LIMITED", "LLM_QUOTA_EXHAUSTED"].includes(err.code) ||
+                mutationState.uncertain || mutatingToolExecuted || customerIntent.cancelIntent !== "none" ||
+                !(canRead || lastSearch || lastMenu || lastCart || openList)) throw err;
+            // Reuse this turn's grounded results and the existing publication gate. No replay.
+            reply = { text: "", toolCalls: [], usage: { input: 0, output: 0 } };
+          }
           if (reply.model) usedModel = reply.model;
           if (reply.provider) usedProvider = reply.provider;
           if (reply.failover?.used) failoverUsed = true;
           usage.input += reply.usage.input; usage.output += reply.usage.output; wait_ms += reply.waitMs ?? 0;
           if (!reply.toolCalls.length || !canCall) {
-            let out = reply.text;
+            let out = reply.text.trim();
             const orderEvidence = orderLedger.snapshot();
             const ev = collectEvidence([...recent, ...added].flatMap((m) => (m.role === "tool" ? m.results.filter((r) => r.ok).map((r) => r.result) : [])), added.flatMap((m) => (m.role === "tool" ? m.results.filter((r) => r.ok).map((r) => r.result) : [])));
             const userText = [...recent, ...added].flatMap((m) => (m.role === "user" ? [m.text] : [])).join("\n");
@@ -1579,6 +1636,12 @@ export function genieService(s: Services, provider: Provider) {
               if (!isBenignPostPreviewReply) {
                 out = formatOrderEvidenceReply(finalOrderEvidence, { userText: text, intent: customerIntent });
               }
+            }
+            if (!out && !preview && !mutationState.uncertain && !mutatingToolExecuted) {
+              if (asksOpen && openList) out = openListText(openList);
+              else if (lastSearch) out = fallbackReply(lastSearch, ev, false);
+              else if (lastMenu) out = formatGroundedMenuFallback(lastMenu);
+              else if (lastCart) out = formatGroundedCartFallback(lastCart);
             }
             // Before publishing any customer-visible non-mutating output, verify this worker still owns
             // the live conversation lease so an obsolete worker cannot publish stale state after takeover (T09).

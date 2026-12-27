@@ -91,6 +91,28 @@ describe("formatSpokenText", () => {
 });
 
 describe("resolveSpeechVoice & VoiceSpeaker", () => {
+  it.each(["never starts", "never ends", "throws"])("releases stalled playback once if the browser %s", (mode) => {
+    vi.useFakeTimers();
+    const { synth, utterances } = makeMockSynth([]);
+    const speaker = new VoiceSpeaker({ speechSynthesis: synth, UtteranceCtor: MockUtterance as unknown as typeof SpeechSynthesisUtterance });
+    const onError = vi.fn(), onEnd = vi.fn();
+    try {
+      if (mode !== "never ends") vi.mocked(synth.speak).mockImplementationOnce((u) => {
+        utterances.push(u as unknown as MockUtterance);
+        if (mode === "throws") throw new Error("unavailable");
+      });
+      speaker.speak("Order summary", "en-IN", { onError, onEnd });
+      vi.advanceTimersByTime(mode === "never ends" ? 50_000 : 8_000);
+      expect(speaker.isSpeaking()).toBe(false);
+      expect(onError).toHaveBeenCalledTimes(1);
+      utterances[0].onend?.();
+      expect(onEnd).not.toHaveBeenCalled();
+    } finally {
+      speaker.dispose();
+      vi.useRealTimers();
+    }
+  });
+
   it("selects exact regional voice when installed and honestly discloses fallback when missing", () => {
     const voices = [makeVoice("Rishi", "en-IN"), makeVoice("Lekha", "hi-IN")];
 

@@ -376,7 +376,7 @@ describe("Clean Restaurant & Dish Cards", () => {
     expect(html).not.toContain("100% Match");
     expect(html).toContain("Masala Dosa (Regular)");
     expect(html).toContain("₹180");
-    expect(html).toContain('src="/images/south_indian.jpg"');
+    expect(html).toContain('src="/images/dishes/masala-dosa.jpg"');
 
     // Hard-constraint ineligibility still blocks Add to Cart even when hideMatchSummary is true
     const blockedHtml = renderToStaticMarkup(

@@ -136,6 +136,7 @@ export class VoiceSpeaker {
   private speaking = false;
   private paused = false;
   private seq = 0;
+  private playbackTimer?: ReturnType<typeof setTimeout>;
   private onVoicesChangedBound: (() => void) | null = null;
 
   constructor(env: SpeechEnv = {}) {
@@ -207,20 +208,36 @@ export class VoiceSpeaker {
     utterance.rate = 1.02;
     utterance.pitch = 1.0;
 
+    // Some browsers accept speak() and never fire start, end or error. A stalled
+    // utterance must release listening without ever counting as a spoken preview.
+    const waitForPlayback = (ms: number) => {
+      clearTimeout(this.playbackTimer);
+      this.playbackTimer = setTimeout(() => {
+        if (mySeq !== this.seq) return;
+        if (this.paused) return waitForPlayback(ms);
+        this.stop();
+        callbacks.onError?.("Audio playback stalled. Please read Genie's reply on screen.");
+      }, ms);
+    };
     utterance.onstart = () => {
       if (mySeq !== this.seq) return;
+      waitForPlayback(50_000);
       this.speaking = true;
       this.paused = false;
       callbacks.onStart?.();
     };
     utterance.onend = () => {
       if (mySeq !== this.seq) return;
+      this.seq++;
+      clearTimeout(this.playbackTimer);
       this.speaking = false;
       this.paused = false;
       callbacks.onEnd?.();
     };
     utterance.onerror = (ev: SpeechSynthesisErrorEvent) => {
       if (mySeq !== this.seq) return;
+      this.seq++;
+      clearTimeout(this.playbackTimer);
       this.speaking = false;
       this.paused = false;
       if (ev.error === "canceled" || ev.error === "interrupted") {
@@ -232,12 +249,21 @@ export class VoiceSpeaker {
 
     this.speaking = true;
     this.paused = false;
-    this.synth.speak(utterance);
+    waitForPlayback(8_000);
+    try {
+      this.synth.speak(utterance);
+    } catch {
+      if (mySeq === this.seq) {
+        this.stop();
+        callbacks.onError?.("Could not play spoken response in this browser.");
+      }
+    }
     return resolution;
   }
 
   stop(): void {
     this.seq++;
+    clearTimeout(this.playbackTimer);
     this.speaking = false;
     this.paused = false;
     if (this.synth) {

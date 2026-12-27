@@ -172,7 +172,7 @@ function Shop({
   const sendRef = useRef<(text: string, meta?: { origin: "text"; source?: PromptSource } | VoiceSubmissionMeta) => Promise<void>>(async () => {});
 
   const lastTurn = turns.at(-1);
-  const expectingConfirmation = Boolean(lastTurn?.who === "genie" && lastTurn.preview && !busy);
+  const expectingConfirmation = Boolean(lastTurn?.who === "genie" && lastTurn.preview && !lastTurn.error && !busy);
   const currentVoicePreview = expectingConfirmation && (section === "genie" || miniChatOpen) && lastTurn?.id === lastLiveReply?.id &&
     lastLiveReply?.preview?.conversationId === conv ? lastLiveReply.preview : undefined;
   const activeToolsBusy = Boolean(busy && lastTurn?.who === "genie" && lastTurn.tools.length > 0 && !lastTurn.text);
@@ -492,6 +492,9 @@ function Shop({
     setTurns((ts) => [...ts, { id: id - 1, who: "user", text, tools: [] }, { id, who: "genie", userQuery: text, tools: [] }]);
     const patch = (f: (t: Turn) => Turn) => setTurns((ts) => ts.map((t) => (t.id === id ? f(t) : t)));
     let replyText = "";
+    let fullReply = "";
+    let errorSpeech = "";
+    const uncertain = "Please check your cart and Orders before trying again.";
     let replyConversation = conv;
     const stream: { checkout?: ReturnType<typeof voiceCheckoutPrompt>; completed: boolean } = { completed: false };
     let hadError = false;
@@ -511,8 +514,10 @@ function Shop({
         } else if (e.type === "message") {
           // Guard against duplicate message emission on partial/interrupted streams
           if (!hadError) {
-            replyText = e.short ?? e.text;
-            patch((t) => ({ ...t, text: replyText }));
+            fullReply = e.text.trim();
+            replyText = e.short?.trim() ?? fullReply;
+            const visible = replyText;
+            patch((t) => ({ ...t, text: visible }));
           }
         } else if (e.type === "preview") {
           if (origin === "voice") {
@@ -521,11 +526,13 @@ function Shop({
           }
           patch((t) => ({ ...t, preview: e.preview, big: e.big_order_step }));
         } else if (e.type === "order") {
+          if (!fullReply) fullReply = "See the order details below.";
           patch((t) => ({ ...t, order: e.order }));
           setOrder(e.order);
         } else if (e.type === "error") {
           hadError = true;
-          patch((t) => ({ ...t, text: e.message, error: true, retryable: Boolean(e.can_retry) }));
+          errorSpeech = e.can_retry ? "I couldn't get an answer right now. Please try again in a moment." : "I couldn't finish that request. " + uncertain;
+          patch((t) => ({ ...t, text: e.message?.trim() || errorSpeech, error: true, retryable: Boolean(e.can_retry), preview: undefined }));
         } else if (e.type === "done") {
           stream.completed = true;
           if (!hadError && e.failover_used && e.failover_notice) {
@@ -536,19 +543,27 @@ function Shop({
       { request_id: requestId, channel: "web_text",
         voice_preview_turn: approval === null ? null : approval?.turn },
       );
+      if (!hadError && !replyText && fullReply) {
+        replyText = fullReply;
+        patch((t) => t.preview ? t : { ...t, text: fullReply });
+      }
     } catch (e) {
-      hadError = true;
-      // Post-submission transport/stream failure: outcome is unknown, so never offer blind automatic retry.
-      patch((t) => ({ ...t, text: `${errMsg(e)} Please check your cart and Orders before trying again.`, error: true, retryable: false }));
+      if (!hadError) {
+        hadError = true;
+        // The backend may have committed a change. Keep receipts, disarm partial previews and never replay.
+        const reason = e instanceof ApiError ? e.message : "I lost the connection to Genie.";
+        errorSpeech = reason + " " + uncertain;
+        patch((t) => ({ ...t, text: (t.order && t.text ? t.text + "\n\n" : "") + errorSpeech, error: true, retryable: false, preview: undefined }));
+      }
     } finally {
       inFlightSendRef.current = false;
       setBusy(false);
     }
     // The chat card uses the short introduction. Speech needs the actual
     // items, amount and question, even when that introduction is empty.
-    const checkout = stream.completed ? stream.checkout : null;
-    const speech = checkout?.text ?? replyText;
-    if (!hadError && speech.trim()) {
+    const checkout = stream.completed && !hadError ? stream.checkout : null;
+    const speech = hadError ? errorSpeech : checkout?.text ?? replyText;
+    if (speech.trim() && (!hadError || origin === "voice")) {
       setLastLiveReply({ id, text: speech, origin, requestId, voiceSessionId, preview: checkout?.preview });
     }
     void refresh();

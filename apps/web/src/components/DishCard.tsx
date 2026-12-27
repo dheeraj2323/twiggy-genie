@@ -42,6 +42,8 @@ export function DishCard({
   onViewMenu,
 }: Props) {
   const [showWhy, setShowWhy] = useState(false);
+  const [failedPhoto, setFailedPhoto] = useState<string | null>(null);
+  const photo = dishImage(dish.name, cuisine);
   const blocked = dish.orderable === false || dish.is_available === false || (match && !match.eligible);
   const blockedReason = dish.blocked_reasons?.[0]?.message ?? match?.exclusionReasons[0];
 
@@ -55,13 +57,12 @@ export function DishCard({
   return (
     <article className={`dish-card${blocked ? " blocked" : ""}`}>
       <div className="dish-media">
-        <img
-          src={dishImage(dish.name, cuisine)}
-          alt={dish.name}
-          width={640}
-          height={360}
-          loading="lazy"
-        />
+        {photo && photo !== failedPhoto ? (
+          <img key={photo} src={photo} alt={dish.name} title="AI-generated dish image"
+            width={464} height={260} loading="lazy" decoding="async" onError={() => setFailedPhoto(photo)} />
+        ) : (
+          <span className="dish-photo-unavailable">Photo unavailable</span>
+        )}
         <div className="dish-badges-top">
           <span className={`diet-pill ${dish.veg_type}`}>
             <VegMark type={dish.veg_type} />

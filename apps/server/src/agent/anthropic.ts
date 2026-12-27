@@ -18,9 +18,9 @@ export function anthropicProvider(
   const sdk = client ?? new Anthropic({ apiKey, maxRetries: opts.maxRetries ?? 2, timeout: 60_000 });
   return {
     name: "anthropic", model,
-    async generate({ system, messages, tools }) {
+    async generate({ system, messages, tools, signal }) {
       try {
-        const r: any = await sdk.messages.create({ model, max_tokens: 4096, system, messages: toAnthropic(messages, model), ...(tools.length ? { tools: tools.map((t) => ({ name: t.name, description: t.description, input_schema: t.inputSchema })) } : {}) });
+        const r: any = await sdk.messages.create({ model, max_tokens: 4096, system, messages: toAnthropic(messages, model), ...(tools.length ? { tools: tools.map((t) => ({ name: t.name, description: t.description, input_schema: t.inputSchema })) } : {}) }, { signal, timeout: 10_000 });
         if (r.stop_reason === "refusal") {
           throw Object.assign(new Error("Anthropic safety refusal"), { stop_reason: "refusal" });
         }

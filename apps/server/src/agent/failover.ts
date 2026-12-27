@@ -715,6 +715,7 @@ export function createFailoverProvider(opts: FailoverProviderOptions): Provider 
       let primaryFailureStatus: number | null | undefined;
 
       for (let idx = 0; idx < eligibleCandidates.length; idx++) {
+        req.signal?.throwIfAborted();
         const candidate = eligibleCandidates[idx];
         const target = candidate.target;
 
@@ -741,6 +742,7 @@ export function createFailoverProvider(opts: FailoverProviderOptions): Provider 
         const t0 = performance.now();
         try {
           const reply = await candidate.provider.generate(req);
+          req.signal?.throwIfAborted();
           const durationMs = Math.round(performance.now() - t0);
           health.markHealthy(target);
           attempts.push({
@@ -783,6 +785,7 @@ export function createFailoverProvider(opts: FailoverProviderOptions): Provider 
             },
           };
         } catch (err) {
+          req.signal?.throwIfAborted();
           const durationMs = Math.round(performance.now() - t0);
           const classification = classifyProviderError(err, target.provider, defaultCooldownMs);
           attempts.push({

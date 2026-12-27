@@ -903,33 +903,83 @@ export async function subscribeConversationEvents(
   }
 }
 
+// Includes time to connect and stream the result, with headroom for the server's
+// 25s inference budget. A lost connection does not imply the turn was rolled back.
+const CHAT_TIMEOUT_MS = 40_000;
 export async function chat(
   message: string,
   conversation_id: string | null,
   on: (e: Event) => void,
   opts?: { request_id?: string; channel?: "web_text" | "composer_dictation"; voice_preview_turn?: number | null },
 ) {
+  const controller = new AbortController();
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const deadline = new Promise<never>((_, reject) => {
+    timer = setTimeout(() => {
+      reject(new ApiError("CHAT_TIMEOUT", "Genie took too long to respond.", 504));
+      controller.abort();
+    }, CHAT_TIMEOUT_MS);
+  });
+  const body = JSON.stringify({
+    message,
+    ...(conversation_id ? { conversation_id } : {}),
+    ...(opts?.request_id ? { request_id: opts.request_id } : {}),
+    ...(opts?.channel ? { channel: opts.channel } : {}),
+    ...(opts?.voice_preview_turn !== undefined ? { voice_preview_turn: opts.voice_preview_turn } : {}),
+  });
+  try {
+    await Promise.race([readChat(body, controller.signal, on), deadline]);
+  } finally {
+    clearTimeout(timer);
+    controller.abort();
+  }
+}
+
+async function readChat(body: string, signal: AbortSignal, on: (e: Event) => void) {
   const r = await fetch("/api/chat", {
     method: "POST",
     headers: { "content-type": "application/json" },
-    body: JSON.stringify({
-      message,
-      ...(conversation_id ? { conversation_id } : {}),
-      ...(opts?.request_id ? { request_id: opts.request_id } : {}),
-      ...(opts?.channel ? { channel: opts.channel } : {}),
-      ...(opts?.voice_preview_turn !== undefined ? { voice_preview_turn: opts.voice_preview_turn } : {}),
-    }),
+    body, signal,
   });
-  if (!r.ok || !r.body) return fail(r);
+  signal.throwIfAborted();
+  if (!r.ok) return fail(r);
+  const incomplete = new ApiError("CHAT_INCOMPLETE", "Genie's reply was interrupted.", 502);
+  if (!r.body) throw incomplete;
   const rd = r.body.pipeThrough(new TextDecoderStream()).getReader();
   let buf = "";
-  for (;;) {
-    const { done, value } = await rd.read();
-    if (done) return;
-    buf += value;
-    const parts = buf.split("\n\n");
-    buf = parts.pop()!;
-    for (const p of parts) if (p.startsWith("data: ")) on(JSON.parse(p.slice(6)));
+  let answered = false;
+  const cancel = () => { void rd.cancel().catch(() => {}); };
+  signal.addEventListener("abort", cancel, { once: true });
+  try {
+    for (;;) {
+      const { done, value } = await rd.read();
+      signal.throwIfAborted();
+      buf += value ?? "";
+      const parts = buf.split(/\r?\n\r?\n/);
+      buf = done ? "" : parts.pop()!;
+      for (const part of parts) {
+        if (!part.startsWith("data:")) continue;
+        let e: Event;
+        try { e = JSON.parse(part.slice(5)); } catch { throw incomplete; }
+        if (e?.type === "message") {
+          if (typeof e.text !== "string" || !e.text.trim()) continue;
+          answered = true;
+        } else if (e?.type === "error" || e?.type === "preview" || e?.type === "order") {
+          if (e.type === "preview" && (!Array.isArray(e.preview?.items) || !e.preview.restaurant)) throw incomplete;
+          if (e.type === "order" && (!e.order?.order_id || !Array.isArray(e.order.items))) throw incomplete;
+          answered = true;
+        } else if (e?.type === "done") {
+          if (!answered) throw incomplete;
+          on(e);
+          return;
+        } else if (e?.type !== "conversation" && e?.type !== "tool") continue;
+        on(e);
+      }
+      if (done) throw incomplete;
+    }
+  } finally {
+    signal.removeEventListener("abort", cancel);
+    cancel();
   }
 }
 
