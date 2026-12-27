@@ -470,12 +470,18 @@ describe("P1-01 Pass 4 companion: live channel protection, cross-feature control
           if (Date.now() - waitYes > 4000) throw new Error("Timed out waiting for placement commentary");
           await new Promise((r) => setTimeout(r, 15));
         }
-        const rowsAfter = (await pool.query("select id, status from orders where user_id=$1 order by placed_at", [uid])).rows;
+        // Both orders share the frozen test clock. Identify the new order independently of row order.
+        const rowsAfter = (await pool.query("select id, status from orders where user_id=$1", [uid])).rows;
         expect(rowsAfter).toHaveLength(2);
-        const placedId = rowsAfter[1].id as string;
+        expect(rowsAfter).toContainEqual({ id: ord.order_id, status: "cancelled" });
+        const fresh = rowsAfter.filter((row) => row.id !== ord.order_id);
+        expect(fresh).toHaveLength(1);
+        expect(fresh[0].status).toBe("placed");
+        const placedId = fresh[0].id as string;
         const yesComm = ws.sent.filter((e) => e.type === "session.commentary.append" && e.delegation_id === "del_p4_yes");
         expect(yesComm).toHaveLength(1);
         expect(yesComm[0].content).toContain(placedId);
+        expect(yesComm[0].content).not.toContain(ord.order_id);
 
         // Follow-up typed cart check stays silent!
         await app.inject({ method: "POST", url: "/api/chat", headers, payload: { conversation_id: cid, message: "Where is my cart?" } });
