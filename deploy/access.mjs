@@ -41,7 +41,7 @@ export function stagingAccess(origin, key) {
       return reply.code(401).send({ error: { code: "STAGING_SIGN_IN_REQUIRED" } });
     });
 
-    // Limit form parsing to this route. Existing JSON, MCP and stream handlers stay intact.
+    // Limit form parsing to the staging sign-in and logout routes. Existing JSON, MCP and stream handlers stay intact.
     app.register(async (login) => {
       login.addContentTypeParser("application/x-www-form-urlencoded", { parseAs: "string", bodyLimit: 1024 },
         (_req, body, done) => done(null, new URLSearchParams(body)));
@@ -54,12 +54,12 @@ export function stagingAccess(origin, key) {
         return reply.setCookie(cookie, issue(), { ...flags, maxAge: lifetime })
           .code(303).header("location", "/").send();
       });
+      login.post("/__staging/logout", { bodyLimit: 1024 }, async (req, reply) => {
+        if (req.headers.origin !== origin) return reply.code(403).send();
+        return reply.clearCookie(cookie, flags).code(303).header("location", "/").send();
+      });
     });
     app.get("/__staging", async (_req, reply) => form(reply, false, true));
-    app.post("/__staging/logout", async (req, reply) => {
-      if (req.headers.origin !== origin) return reply.code(403).send();
-      return reply.clearCookie(cookie, flags).code(303).header("location", "/").send();
-    });
   };
 }
 

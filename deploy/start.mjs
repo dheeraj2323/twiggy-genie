@@ -52,6 +52,18 @@ export async function buildStaging(env, pool, logger = true) {
       throw new Error("Refusing to serve an unprotected staging route");
     }
   }
+  // Include browser form encoding in readiness. These in-process probes never leave Fastify.
+  const headers = { host: new URL(origin).host, origin, "content-type": "application/x-www-form-urlencoded" };
+  const login = await app.inject({ method: "POST", url: "/__staging/session", headers,
+    payload: new URLSearchParams({ password: env.STAGING_ACCESS_KEY }).toString() });
+  const cookie = login.headers["set-cookie"]?.split(";")[0];
+  if (login.statusCode !== 303 || !cookie) throw new Error("Staging sign-in check failed");
+  const home = await app.inject({ url: "/index.html", headers: { host: headers.host, cookie } });
+  const logout = await app.inject({ method: "POST", url: "/__staging/logout",
+    headers: { ...headers, cookie }, payload: "logout=1" });
+  if (home.statusCode !== 200 || logout.statusCode !== 303 || !logout.headers["set-cookie"]?.includes("Max-Age=0")) {
+    throw new Error("Staging session check failed");
+  }
   return { app, cfg };
 }
 

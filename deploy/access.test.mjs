@@ -68,9 +68,21 @@ test("the signed session is separate from app cookies and bearer credentials", a
   const auth = await request("/check", {cookie:cookie+"; twiggy_claude_session=sample",authorization:"Bearer user"});
   assert.deepEqual(auth.json(),{auth:"Bearer user",session:"sample"});
   assert.equal((await request("/check", {cookie:cookie.slice(0,-1)+(cookie.endsWith("x")?"y":"x")})).statusCode,401);
-  const logout = await request("/__staging/logout", {cookie,origin},"POST");
+});
+test("browser logout clears only the staging cookie and checks origin", async () => {
+  const res = await login(key);
+  const cookie = res.headers["set-cookie"].split(";")[0];
+  const headers = {cookie, origin, "content-type":"application/x-www-form-urlencoded"};
+  const foreign = await request("/__staging/logout", {...headers,origin:"https://other.invalid"},"POST","logout=1");
+  assert.equal(foreign.statusCode,403);
+  assert.ok(!foreign.headers["set-cookie"]);
+  const logout = await request("/__staging/logout", headers,"POST","logout=1");
   assert.equal(logout.statusCode,303);
-  assert.match(logout.headers["set-cookie"],/Max-Age=0/i);
+  assert.equal(logout.headers.location,"/");
+  assert.match(logout.headers["set-cookie"],/^__Host-twiggy-stage=;.*Max-Age=0/i);
+  assert.equal((await request("/__staging/logout", headers, "POST", "")).statusCode,303);
+  assert.equal((await request("/__staging/logout", {cookie,origin}, "POST")).statusCode,303);
+  assert.equal((await request("/api/chat", headers, "POST", "message=hello")).statusCode,415);
 });
 test("an expired staging session is rejected", async t => {
   const res = await login(key);
