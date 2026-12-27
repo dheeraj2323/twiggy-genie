@@ -197,7 +197,10 @@ export function geminiVoiceTranscriber(
           continue;
         }
         try {
-          const res = await withinModelDeadline(deadline - performance.now(), (signal) => client.models.generateContent({
+          // Keep the per-attempt limit local. The SDK converts httpOptions.timeout
+          // into X-Server-Timeout, and Gemini rejects deadlines below 10 seconds.
+          const attemptMs = Math.min(8_000, deadline - performance.now());
+          const res = await withinModelDeadline(attemptMs, (signal) => client.models.generateContent({
             model,
             contents: [
               {
@@ -210,7 +213,6 @@ export function geminiVoiceTranscriber(
             ],
             config: {
               abortSignal: signal,
-              httpOptions: { timeout: 8_000 },
               responseMimeType: "application/json",
               temperature: 0,
             },
@@ -230,8 +232,17 @@ export function geminiVoiceTranscriber(
           }
           return parseModelJson(text);
         } catch (e) {
-          if (e instanceof AppError) throw e;
+          if (e instanceof AppError) {
+            // A local timeout can use the next model without marking the shared
+            // chat provider unhealthy. Never retry transcription validation errors.
+            if (e.code !== "LLM_UNAVAILABLE" || performance.now() >= deadline) throw e;
+            lastErr = e;
+            continue;
+          }
           const wrapped = providerError("gemini", e, cooldownMs);
+          if (wrapped.code === "LLM_INVALID_REQUEST") {
+            throw new AppError(wrapped.code, "I couldn't transcribe that recording. Please try speaking again or type your message.", wrapped.status);
+          }
           const classification = classifyProviderError(wrapped, "gemini", cooldownMs);
           if (!classification.shouldFailover) throw wrapped;
           if (classification.markUnhealthy) opts.health?.markUnhealthy(target, classification);
