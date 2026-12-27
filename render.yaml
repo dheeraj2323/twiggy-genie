@@ -1,0 +1,53 @@
+# Private preview. Never point this service at an existing application database.
+services:
+  - type: web
+    name: twiggy-genie-staging
+    runtime: node
+    region: singapore
+    plan: free
+    branch: main
+    autoDeployTrigger: 'off'
+    buildCommand: npm ci --include=dev --no-audit --no-fund && npm run build && node --test deploy/access.test.mjs
+    startCommand: node deploy/start.mjs
+    healthCheckPath: /healthz
+    envVars:
+      - key: NODE_VERSION
+        value: "26.14.0"
+      - key: NODE_ENV
+        value: production
+      - key: STAGING_ACCESS_KEY
+        sync: false
+      - key: DATABASE_URL
+        fromDatabase:
+          name: twiggy-genie-stage-db
+          property: connectionString
+      - key: EVAL_TOKEN_ENABLED
+        value: "false"
+      - key: RATE_LIMITS
+        value: "on"
+      - key: HOURS_MODE
+        value: strict
+      - key: WEATHER_ENABLED
+        value: "false"
+      - key: LLM_PROVIDER
+        value: gemini
+      - key: GEMINI_API_KEY
+        sync: false
+      - key: GEMINI_MODEL
+        value: gemini-3.5-flash-lite
+      - key: AI_FALLBACK_1_PROVIDER
+        value: gemini
+      - key: AI_FALLBACK_1_MODEL
+        value: gemini-3.1-flash-lite
+      - key: AI_FALLBACK_2_PROVIDER
+        value: gemini
+      - key: AI_FALLBACK_2_MODEL
+        value: gemini-3.8-flash
+      # Additional provider secrets and opt-in voice flags belong in the Render dashboard.
+databases:
+  - name: twiggy-genie-stage-db
+    databaseName: twiggy_stage
+    postgresMajorVersion: "18"
+    region: singapore
+    plan: free
+    ipAllowList: []

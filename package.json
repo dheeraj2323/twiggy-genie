@@ -1,0 +1,32 @@
+{
+  "name": "twiggy-genie-claude",
+  "private": true,
+  "type": "module",
+  "engines": {
+    "node": ">=24"
+  },
+  "workspaces": [
+    "apps/server",
+    "apps/web"
+  ],
+  "devDependencies": {
+    "@types/node": "^26.6.12",
+    "@types/pg": "^8.23.1",
+    "embedded-postgres": "^18.7.0-beta.19",
+    "typescript": "^7.1.2",
+    "vitest": "^5.1.2"
+  },
+  "scripts": {
+    "setup": "node scripts/setup.mjs",
+    "dev": "node scripts/dev.mjs",
+    "start": "node apps/server/src/main.ts",
+    "build": "npm run build -w apps/web",
+    "typecheck": "tsc -p . && tsc -p apps/web",
+    "test": "vitest run",
+    "test:web": "vitest run --config apps/web/vitest.config.ts",
+    "verify:pg": "node scripts/verify-pg.mjs",
+    "verify:data": "shasum -a 256 -c docs/source-checksums.sha256",
+    "eval": "node eval/run.ts",
+    "dev:eval": "node scripts/dev.mjs --no-web --eval"
+  }
+}
