@@ -755,6 +755,25 @@ export function orderService(pool: pg.Pool, clock: Clock, cfg: Pick<Config, "HOU
         return out;
       });
     },
+    // Read only the fields needed for selection. A stored open status can
+    // already be delivered in simulated time. Don't hide an older active
+    // order behind a more recent delivery or cancellation.
+    async statusTargets(userId: string) {
+      const now = clock.now();
+      const { rows } = await pool.query<{
+        id: string; status: OrderStatus; placed_at: Date; prep_minutes: number; travel_minutes: number;
+      }>(
+        `select id, status, placed_at, prep_minutes, travel_minutes from orders
+         where user_id=$1 and (status not in ('delivered','cancelled') or id in (
+           select id from orders where user_id=$1 order by placed_at desc, id desc limit 2
+         )) order by placed_at desc, id desc`, [userId],
+      );
+      const active = rows.filter(o => {
+        const { status } = projectOrderState(o, [], now);
+        return status !== "delivered" && status !== "cancelled";
+      });
+      return { recent: rows.slice(0, 2).map(o => o.id), active: active.map(o => o.id) };
+    },
     async list(userId: string) {
       return tx(pool, async (c) => {
         const out = [];

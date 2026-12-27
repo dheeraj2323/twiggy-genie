@@ -13,6 +13,7 @@ export interface ChatTurn {
   preview?: Preview;
   big?: boolean;
   order?: Order;
+  orders?: Order[];
   /** Live override when the user edits requirements directly in "Genie's understanding". */
   editedReq?: ExtractedRequirements;
   editedSearch?: SearchResult;

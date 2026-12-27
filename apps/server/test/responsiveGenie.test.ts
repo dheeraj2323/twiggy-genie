@@ -79,6 +79,9 @@ for (const origin of ["text", "voice"] as const) {
   it(origin + " preserves explicit and latest status evidence during provider exhaustion", async () => {
     const userId = await user(), generate = offline(), g = gateway(generate);
     const named = await place(userId);
+    const single = await g.processTurn({ ...source, userId, text: "Where is my order?" });
+    expect(single.replyText).toContain(named);
+    expect(generate).toHaveBeenCalledTimes(1);
     clock.advanceMinutes(1);
     const latest = await place(userId);
     for (const [text, target] of [["Track order " + named, named], ["Where is my order?", latest]]) {
@@ -86,7 +89,10 @@ for (const origin of ["text", "voice"] as const) {
       expect(result.order?.order_id).toBe(target);
       expect(result.replyText).toContain(target);
       expect(result.hadError).toBe(false);
+      if (target === named) expect(result.replyText).not.toContain(latest);
+      else expect(result.orders?.map(o => o.order_id)).toEqual([named, latest]);
     }
+    // Only the original single-order and explicit ID requests need the provider.
     expect(generate).toHaveBeenCalledTimes(2);
   });
 }

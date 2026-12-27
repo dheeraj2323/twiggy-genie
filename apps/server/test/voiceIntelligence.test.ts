@@ -114,6 +114,7 @@ describe("Seeded PostgreSQL Catalogue Voice Entity & Safety Validation", () => {
 
   it.each([
     "Hello", "Hi", "Hey!", "I want to order", "What can I order?", "Track my order", "Check my order",
+    "Status of the order.", "Show me both my orders.", "Where are my orders?", "Order status?",
     "Cancel my order", "Suggest something nice to eat", "Show me fries", "Can I get something nice for lunch?",
   ])("forwards complete conversational speech unchanged with the full city catalogue — %s", async (text) => {
     const result = await transcribe(text);

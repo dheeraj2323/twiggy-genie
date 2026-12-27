@@ -4,6 +4,7 @@
 // persistence, request deduplication, live UI event fanout, and text-turn silence.
 import { orderStatusText } from "../domain/rules.ts";
 import type { Genie, GenieEvent } from "./genie.ts";
+import type { VerifiedOrderView } from "./orderEvidence.ts";
 
 export type TurnOrigin = "text" | "voice";
 export type TurnChannel = "web_text" | "live_voice" | "composer_dictation";
@@ -27,6 +28,8 @@ export interface GatewayTurnResult {
   channel: TurnChannel;
   replyText: string;
   spokenSummary: string;
+  /** All verified cards for this turn, preserving the single-order field for older clients. */
+  orders?: VerifiedOrderView[];
   preview: any | null;
   bigOrderStep: boolean;
   order: any | null;
@@ -346,6 +349,7 @@ export function createConversationGateway(genie: Genie) {
           preview,
           bigOrderStep,
           order,
+          orders: [...observedOrders.values()],
           hadError,
           errorCode,
           errorMessage,

@@ -13,6 +13,7 @@ import { tools as mcpTools } from "../schemas.ts";
 import type { Services } from "../services.ts";
 import type { Message, Provider, Reply, ToolResult, Usage } from "./provider.ts";
 import { relativeOrderIndex } from "./relativeOrder.ts";
+import { orderStatusScope, planStatus, statusLine } from "./orderStatus.ts";
 import { TURN_MODEL_MS, withinModelDeadline } from "./modelDeadline.ts";
 import { ProviderChainExhaustedError } from "./failover.ts";
 import { checkReply, collectEvidence, fallbackReply, openListText, vocabulary as makeVocabulary, type OpenList, type Vocabulary } from "./grounding.ts";
@@ -951,6 +952,7 @@ export function genieService(s: Services, provider: Provider) {
         st.pending = undefined;
         const customerIntent = analyzeOrderIntent(text);
         const relative = relativeOrderIndex(text);
+        const scope = relative === null && customerIntent.cancelIntent === "none" ? orderStatusScope(text) : null;
         const untrackedDeclared = [...new Set([...st.avoid, ...recorded.untracked_allergens])].filter(
           (a) => !LABELLED_ALLERGENS.includes(a),
         );
@@ -1039,7 +1041,7 @@ export function genieService(s: Services, provider: Provider) {
           customerIntent.trackExplicitIds.length === 0 &&
           customerIntent.trackInvalidRefs.length === 0 &&
           customerIntent.cancelIntent === "none" &&
-          (relative !== null || customerIntent.readPolicy === "unverified_or_latest" ||
+          (scope !== null || relative !== null || customerIntent.readPolicy === "unverified_or_latest" ||
             customerIntent.asksOrderStatus ||
             customerIntent.asksAboutPronounStatus)
         ) {
@@ -1099,6 +1101,43 @@ export function genieService(s: Services, provider: Provider) {
           say(intro + formatSingleOrderReply(tracked.result, "track"));
           emitOrderOnce(tracked.result);
           return;
+        }
+
+        if (scope && !st.unverifiedPlacement) {
+          const plan = planStatus(scope, await s.orders.statusTargets(userId), MAX_TOOL_CALLS);
+          if (!(await ownsLease())) {
+            abortLeaseLost("Your conversation moved on before I could check your orders.");
+            return;
+          }
+          if (plan) {
+            const lines: string[] = [plan.intro];
+            const verified: VerifiedOrderView[] = [];
+            for (const [i, order_id] of plan.targets.entries()) {
+              if (!(await ownsLease())) {
+                abortLeaseLost("Your conversation moved on before I could check your orders.");
+                return;
+              }
+              const tracked = await call("track_order", { order_id });
+              if (leaseLost || tracked.result?.error?.code === "CONVERSATION_LEASE_LOST") {
+                abortLeaseLost("Your conversation moved on before I could check your orders.");
+                return;
+              }
+              if (tracked.ok && isVerifiedOrderView(tracked.result) && tracked.result.order_id === order_id) {
+                verified.push(tracked.result);
+                lines.push(statusLine(tracked.result, i + 1));
+              } else {
+                lines.push("I couldn't verify order " + (i + 1) + ". Please check Orders for its status.");
+              }
+            }
+            if (!(await ownsLease())) {
+              abortLeaseLost("Your conversation moved on before I could finish checking your orders.");
+              return;
+            }
+            if (verified.some(o => typeof o.minutes_remaining === "number")) lines.push("Tracking times are simulated.");
+            say(lines.join("\n"));
+            for (const order of verified) emitOrderOnce(order);
+            return;
+          }
         }
 
         const past = (await s.pool.query("select content from messages where conversation_id=$1 order by id", [id])).rows.map((r) => r.content as Message);

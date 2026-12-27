@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from "react";
-import { orderStageLabel } from "./lib/orderLifecycle.ts";
+import { isActiveOrder, orderStageLabel, restoredTrackingCards, sidebarOrders, upsertOrder, withOrder } from "./lib/orderLifecycle.ts";
 import {
   activateDietProfile,
   addCartItem,
@@ -153,7 +153,8 @@ function Shop({
   const [busy, setBusy] = useState(false);
   const [draft, setDraft] = useState("");
   const [cart, setCart] = useState<Cart | null>(null);
-  const [order, setOrder] = useState<Order | null>(null);
+  const [orders, setOrders] = useState<Order[]>([]);
+  const updateOrder = useCallback((order: Order) => setOrders(current => upsertOrder(current, order)), []);
   const [sideErr, setSideErr] = useState("");
   const [cartFeedback, setCartFeedback] = useState("");
   const [addingDishId, setAddingDishId] = useState<string | null>(null);
@@ -232,7 +233,7 @@ function Shop({
     try {
       const [c, o] = await Promise.all([api<Cart>("GET", "/cart"), api<{ orders: Order[] }>("GET", "/orders")]);
       setCart(c);
-      setOrder(o.orders[0] ?? null);
+      setOrders(o.orders);
       if (clearError) setSideErr("");
     } catch (e) {
       setSideErr(errMsg(e));
@@ -338,12 +339,14 @@ function Shop({
               lastUser = m.text;
               return { id: n.current++, who: "user", text: m.text, tools: [] };
             }
+            const tools = byTurn.get(turnNum) ?? [];
             return {
               id: n.current++,
               who: "genie",
               userQuery: lastUser,
               text: m.text,
-              tools: byTurn.get(turnNum) ?? [],
+              tools,
+              orders: restoredTrackingCards(m.text, tools),
             };
           }),
         );
@@ -355,7 +358,7 @@ function Shop({
     );
   }, []);
 
-  const liveOrder = order && !["delivered", "cancelled"].includes(order.status);
+  const liveOrder = orders.some(isActiveOrder);
   useEffect(() => {
     if (!liveOrder) return;
     const t = setInterval(() => void refresh(), 10_000);
@@ -406,7 +409,7 @@ function Shop({
 
         if (ev.type === "tool") {
           patchLive((t) => ({ ...t, tools: [...t.tools, ev] }));
-          if (["add_to_cart", "place_order", "cancel_order", "track_order"].includes(ev.name)) {
+          if (["add_to_cart", "place_order", "cancel_order"].includes(ev.name)) {
             void refresh();
           }
         } else if (ev.type === "message") {
@@ -414,8 +417,8 @@ function Shop({
         } else if (ev.type === "preview") {
           patchLive((t) => ({ ...t, preview: ev.preview, big: ev.big_order_step }));
         } else if (ev.type === "order") {
-          patchLive((t) => ({ ...t, order: ev.order }));
-          setOrder(ev.order);
+          patchLive((t) => withOrder(t, ev.order));
+          updateOrder(ev.order);
         } else if (ev.type === "error") {
           patchLive((t) => ({ ...t, text: ev.message, error: true, retryable: Boolean(ev.can_retry) }));
         } else if (ev.type === "done") {
@@ -434,7 +437,7 @@ function Shop({
     return () => {
       ac.abort();
     };
-  }, [voice.voiceProvider, voice.sessionActive, voice.liveSessionId, conv, refresh]);
+  }, [voice.voiceProvider, voice.sessionActive, voice.liveSessionId, conv, refresh, updateOrder]);
 
   useEffect(() => {
     end.current?.scrollIntoView({ behavior: "smooth", block: "end" });
@@ -510,7 +513,7 @@ function Shop({
         } else if (e.type === "tool") {
           patch((t) => ({ ...t, tools: [...t.tools, e] }));
           if (origin === "voice" && typeof e.latency_ms === "number") voice.recordToolDuration(e.latency_ms);
-          if (["add_to_cart", "place_order", "cancel_order", "track_order"].includes(e.name)) void refresh();
+          if (["add_to_cart", "place_order", "cancel_order"].includes(e.name)) void refresh();
         } else if (e.type === "message") {
           // Guard against duplicate message emission on partial/interrupted streams
           if (!hadError) {
@@ -527,8 +530,8 @@ function Shop({
           patch((t) => ({ ...t, preview: e.preview, big: e.big_order_step }));
         } else if (e.type === "order") {
           if (!fullReply) fullReply = "See the order details below.";
-          patch((t) => ({ ...t, order: e.order }));
-          setOrder(e.order);
+          patch((t) => withOrder(t, e.order));
+          updateOrder(e.order);
         } else if (e.type === "error") {
           hadError = true;
           errorSpeech = e.can_retry ? "I couldn't get an answer right now. Please try again in a moment." : "I couldn't finish that request. " + uncertain;
@@ -1062,7 +1065,7 @@ function Shop({
                         />
                       )}
 
-                      {t.order && <ChatOrderCard o={t.order} />}
+                      {(t.orders ?? (t.order ? [t.order] : [])).map(o => <ChatOrderCard key={o.order_id} o={o} />)}
                     </div>
                   )}
                 </article>
@@ -1127,7 +1130,7 @@ function Shop({
             onRemove={handleRemove}
             onClear={handleClear}
             onOrderPlaced={(o) => {
-              setOrder(o);
+              updateOrder(o);
               setPreferredCouponId(null);
               setTurns((ts) => ts.map((t) => (t.preview ? { ...t, preview: undefined, order: o } : t)));
               flashCart(`Order placed with ${o.restaurant.name}`);
@@ -1135,15 +1138,16 @@ function Shop({
             }}
             onRefresh={() => refresh(false)}
           />
-          {order && (
+          {sidebarOrders(orders).map(order => (
             <OrderTracker
+              key={order.order_id}
               order={order}
               onUpdated={(o) => {
-                setOrder(o);
+                updateOrder(o);
                 void refreshRewards();
               }}
             />
-          )}
+          ))}
         </aside>
       </div>
 
