@@ -12,11 +12,40 @@ Twiggy Genie lets you search 120 restaurants and 3,000 dishes across six Indian 
 
 For hands-free ordering in English, start **Voice Assistant**, allow microphone access and wait for **Listening** between turns. When Genie reads numbered options, say “Add option one to my cart.” Confirm the preview as above. While the order is eligible, say “Cancel my order,” listen to the full order, then say “Confirm cancellation” for a single order. If Genie lists several orders, include the number it read. The demo uses Gemini transcription and browser speech synthesis. The separate GPT-Live integration is optional.
 
+### Test logins
+
+- **Guest access** — Select **Try as guest**, Bengaluru and Vegetarian, then **Start ordering**. No password is needed. Try “Show me dosa under ₹400” and open the tool trace.
+- **Account access** — Select **Create account** and use a unique test email and a new password of at least eight characters. Log out, then use **Log in** with those same details to check the saved profile. Each reviewer can use a separate account.
+- **External assistants** — [Request a fresh evaluation token](#obtaining-a-bearer-token) for each test profile. The browser guest cookie and the MCP bearer token serve different clients. Keep credentials out of screenshots and logs.
+
 ### Test the remote MCP service
 
 The public deployment accepts a fresh [evaluation profile](#obtaining-a-bearer-token) without a staging password. Clients use Streamable HTTP with a per-user bearer token. A browser navigation to `/mcp` is a GET and returns HTTP 405 by design.
 
 After installing dependencies, run `node scripts/check-live.mjs` to connect to the deployed site with the official MCP client. The script creates an isolated evaluator profile, validates all eight tool schemas, searches the catalogue and checks the menu and empty cart. It never prints the token or places an order.
+
+## Feature status
+
+| Area | What a reviewer can check |
+| --- | --- |
+| M1 · Identity | Guest access, registration, sign-in, profile settings and separate carts and orders per user. |
+| M2 · Commerce | Menu search, prices, ETA, availability and a simulated order lifecycle. No payment or delivery is initiated. |
+| M3 · MCP | Eight typed tools over Streamable HTTP. The [live check](scripts/check-live.mjs) uses an official SDK client and stops before adding food. Disposable integration tests also cover placement, tracking and cancellation. |
+| M4 · Genie | Streaming text chat, visible tool calls, cart edits, clarification, order previews and explicit confirmation. Model-backed requests depend on provider availability. |
+| M5 · Guardrails | The server checks diet, allergies, hard limits, opening hours and confirmation validity. A profile budget is a preference. An explicit cart limit is binding. Totals above ₹2,000 need another acknowledgement. |
+| M6 · Evaluation | The [runner](eval/run.ts) covers 40 supplied intents and 5 extra cases. [Historical runs](#historical-evaluation-results) include provider errors. A full live evaluation of the current release is outstanding. |
+| Preferences and tracking | Saved profile settings and order history are available. Active orders refresh every 10 seconds. Chat streams tool events and replies. Automatic inference of a customer's usual meal and server-pushed delivery updates are outside the current demo. |
+| Additional features | Group links, time-based suggestions, voice input and spoken replies are implemented. The public site uses Gemini transcription with browser speech synthesis. GPT-Live and external weather lookups are disabled on the demo. |
+
+## AI usage log
+
+| Tool | Work assisted | How the result was checked |
+| --- | --- | --- |
+| Antigravity | Implemented and iterated on checkout confirmation, dietary restrictions, logging and order-reference handling. | Regression tests cover ambiguous confirmations, allergy declarations, sensitive log fields and multiple orders. |
+| OpenAI Codex | Reviewed implementation changes, reproduced failures, wrote fixes and tests, updated deployment and documentation, and checked the public app. | Ran the application and deployment suites, checked browser flows with synthetic speech and used the official MCP client against the live service. |
+| Gemini | At runtime, transcribes speech and helps interpret requests and propose tool calls. | The backend validates tool arguments, prices and order evidence. Only the checkout code can commit a Genie order after confirmation. |
+
+One example of a correction is the two-order case. When a user changes “Track B” to “Sorry, I meant to track C,” the earlier target must be discarded. The order-reference tests exercise corrections and ensure that a tracking question cannot trigger a cancellation.
 
 ## Architecture
 
@@ -42,7 +71,7 @@ Open `.env` and add your LLM API key (never commit `.env` or share API keys):
 
 ## Configuration (`.env`)
 
-See `.env.example` for placeholders. Key environment variables:
+Copy the placeholders from [`.env.example`](.env.example) with `npm run setup`. Keep real credentials in your local `.env` file or the hosting provider’s secret settings.
 
 | Variable | Default | Purpose |
 |---|---|---|

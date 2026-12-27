@@ -8,6 +8,54 @@ Twiggy Genie is a full-stack AI food-ordering platform built with:
 - **Frontend (`apps/web`):** React 19 + TypeScript + Vite light-theme web application featuring Explore Manually, Ask Genie (text + continuous voice + one-shot composer dictation), Group Orders, Diet Profiles, and Genie Rewards.
 - **Official Dataset (`data/twiggy_genie_v1/`):** 120 restaurants (`R001`–`R120`) across 6 Indian cities (`Bengaluru`, `Mumbai`, `Delhi`, `Hyderabad`, `Chennai`, `Pune`), 3,000 dishes (`D0001`–`D3000`), and 40 official evaluation intents verified by SHA-256 checksums (`docs/source-checksums.sha256`).
 
+### Public deployment diagram
+
+```mermaid
+flowchart TD
+    Web["React app in the browser"] -->|Text or transcribed speech| Chat["POST /api/chat"]
+    Web -->|Microphone audio| STT["POST /api/voice/transcribe"]
+    STT -->|Transcription request| Gemini["Gemini"]
+    STT -->|Transcript and validation| Web
+    Chat --> Gateway["ConversationGateway"]
+    Gateway --> Genie["Genie agent"]
+    Genie -->|Turn context| Gemini
+    Gemini -->|Tool proposals and replies| Genie
+    Genie -->|In-process MCP client| Tools["Eight shared MCP tools"]
+    External["External MCP client"] -->|Fresh profile| Eval["POST /api/eval/token"]
+    Eval -->|Bearer token| External
+    External -->|Streamable HTTP with bearer token| Remote["POST /mcp"]
+    Remote -->|Authenticated user| Tools
+    Web -->|Session cookie| API["Commerce REST endpoints"]
+    Tools --> Services["Catalogue, cart and order services"]
+    API --> Services
+    Services --> DB[("PostgreSQL")]
+    Eval --> DB
+    Genie -->|Conversation state and tool records| DB
+    Chat -->|SSE tool events, replies and cards| Web
+```
+
+The web app and the external client reach the same domain services. The external client supplies a bearer token on every request. For browser voice, the client waits for the spoken preview to finish and binds the next clear approval to that preview. Optional GPT-Live transport is described separately below.
+
+### Core data model
+
+The [initial schema](apps/server/migrations/001_init.sql) defines the ownership relationships. [Subsequent migrations](apps/server/migrations) extend them with ETA limits, diet settings, rewards, coupons, group ordering and allergy state.
+
+| Relationship | Stored information and purpose |
+| --- | --- |
+| `users` → `profiles`, `auth_tokens` | A profile holds delivery and dietary preferences. Multiple expiring tokens can belong to one user. The database stores token hashes. |
+| `restaurants` → `dishes` | Each dish references a restaurant. Search combines the menu with restaurant hours and distance from the delivery location. |
+| `users` → `carts` → `cart_items` | The user ID is the cart key. A row per dish stores quantity. The cart version changes when checkout-relevant state changes. |
+| `users` → `confirmations` → `orders` | A preview binds its owner, cart version, content hash, total and expiry. A unique confirmation reference on each order prevents a second order from the same preview. |
+| `orders` → `order_items`, `order_status_history` | Item names, quantities and prices are captured at purchase. History records each simulated status and timestamp. |
+| `users` → `conversations` → `messages`, `tool_calls` | The conversation holds turn state and a busy lease. Messages and tool results support replay and the visible trace. |
+
+### Design trade-offs
+
+- **Shared tools.** The in-process MCP client saves a network hop and shares tool schemas with remote clients. It cannot exercise HTTP authentication or origin handling, so [transport tests](apps/server/test/mcp.test.ts) and a [live SDK check](scripts/check-live.mjs) cover that boundary.
+- **Preview validity.** Rechecking the cart and restricting a confirmation to one use protects against a stale price or duplicate checkout. Changing the cart after preview requires a new preview, even if the customer already agreed to the earlier one.
+- **Order updates.** The server derives simulated status from elapsed time. The browser refreshes active orders every ten seconds. This avoids a delivery worker, with a possible delay before a new status appears. Chat replies and tool events stream separately over SSE.
+- **Language ambiguity.** A spoken choice is tied to a single list in the same conversation. When an order cannot be distinguished safely, the user must clarify. This adds a turn but prevents selecting an order by recency alone.
+
 ## 2. Core Ordering & Safety Invariants
 
 All hard safety rules are enforced deterministically in server-side domain code (`apps/server/src/domain/rules.ts`, `orders.ts`, `catalog.ts`), never delegated to the LLM:
@@ -99,7 +147,9 @@ Additive tables referencing existing `users`, `restaurants`, `dishes`, `confirma
 - **Open-Meteo public API:** Suitable for non-commercial evaluation/development only; swap `WeatherProvider` for commercial use.
 
 
-## Unified ConversationGateway & OpenAI GPT-Live 1.2 Voice Architecture
+## Optional GPT-Live 1.2 voice architecture
+
+The public demo uses the Gemini and browser speech path shown above. The following diagram applies when the OpenAI integration is explicitly enabled.
 
 ```
 Browser (WebRTC audio + oai-events DC)        Browser (Text UI + SSE)
