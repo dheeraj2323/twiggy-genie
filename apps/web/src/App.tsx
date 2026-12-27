@@ -462,6 +462,11 @@ function Shop({
     const voiceSessionId = reqMeta && reqMeta.origin === "voice" ? reqMeta.voiceSessionId : null;
     const replyLanguage = reqMeta?.origin === "voice" ? reqMeta.replyLanguage : undefined;
     const hi = replyLanguage === "hi-IN";
+    const choice = reqMeta?.origin === "voice" ? reqMeta.choice : undefined;
+    if (choice && (choice.conversationId !== conv || choice !== lastLiveReply?.choice ||
+        lastTurn?.id !== lastLiveReply.id || !voice.sessionActive || voice.muted || voiceSessionId !== voice.voiceSessionId)) {
+      throw new Error("That choice has changed. Please ask Genie to read the options again.");
+    }
     const approval = reqMeta?.origin === "voice" ? reqMeta.voicePreview : undefined;
     if (approval && (approval !== currentVoicePreview || voiceSessionId !== voice.voiceSessionId ||
         !voice.sessionActive || voice.muted || approval.expiresAt <= Date.now())) {
@@ -503,7 +508,7 @@ function Shop({
     let errorSpeech = "";
     const uncertain = "Please check your cart and Orders before trying again.";
     let replyConversation = conv;
-    const stream: { checkout?: ReturnType<typeof voiceCheckoutPrompt>; completed: boolean } = { completed: false };
+    const stream: { checkout?: ReturnType<typeof voiceCheckoutPrompt>; choice?: AssistantReplyPayload["choice"]; completed: boolean } = { completed: false };
     let hadError = false;
     try {
       await chat(
@@ -521,6 +526,9 @@ function Shop({
         } else if (e.type === "message") {
           // Guard against duplicate message emission on partial/interrupted streams
           if (!hadError) {
+            if (origin === "voice" && replyConversation && e.voice_choice) {
+              stream.choice = { ...e.voice_choice, conversationId: replyConversation };
+            }
             fullReply = e.text.trim();
             replyText = e.short?.trim() ?? fullReply;
             const visible = replyText;
@@ -548,6 +556,7 @@ function Shop({
         }
       },
       { request_id: requestId, channel: "web_text", reply_language: replyLanguage,
+        voice_choice_ref: choice?.ref,
         voice_preview_turn: approval === null ? null : approval?.turn },
       );
       if (!hadError && !replyText && fullReply) {
@@ -571,7 +580,8 @@ function Shop({
     const checkout = stream.completed && !hadError ? stream.checkout : null;
     const speech = hadError ? errorSpeech : checkout?.text ?? replyText;
     if (speech.trim() && (!hadError || origin === "voice")) {
-      setLastLiveReply({ id, text: speech, origin, requestId, voiceSessionId, preview: checkout?.preview });
+      setLastLiveReply({ id, text: speech, origin, requestId, voiceSessionId, preview: checkout?.preview,
+        choice: stream.completed && !hadError && !checkout ? stream.choice : undefined });
     }
     void refresh();
     box.current?.focus();

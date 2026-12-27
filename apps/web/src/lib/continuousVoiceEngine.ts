@@ -28,6 +28,7 @@ import {
   type VoiceActivityConfig,
 } from "./voiceRecorder.ts";
 import { VoiceMetricsTracker, type LatencySummary } from "./voiceMetrics.ts";
+import { voiceSelection, type VoiceChoice } from "../../../shared/voiceChoice.ts";
 import type { VoicePreview } from "./voiceCheckout.ts";
 import { formatSpokenText, VoiceSpeaker, type SpeechLanguage, type VoiceResolution } from "./voiceSpeech.ts";
 
@@ -37,7 +38,10 @@ export const VOICE_INACTIVITY_ENDED_MESSAGE = "Voice session ended due to inacti
 
 export type ChatRequestOrigin = "text" | "voice";
 
+type SpokenChoice = VoiceChoice & { conversationId: string };
+
 export interface VoiceSubmissionMeta {
+  choice?: SpokenChoice;
   origin: "voice";
   requestId: string;
   voiceSessionId: string;
@@ -47,6 +51,7 @@ export interface VoiceSubmissionMeta {
 }
 
 export interface AssistantReplyPayload {
+  choice?: SpokenChoice;
   id: number;
   text: string;
   origin: ChatRequestOrigin;
@@ -189,6 +194,7 @@ export class ContinuousVoiceEngine {
   private expectingConfirmation = false;
   private currentVoicePreview?: VoicePreview;
   private presentedPreview?: VoicePreview;
+  private presentedChoice?: SpokenChoice;
   private replyArrivedForTurn = false;
   private recoveryAttempts = 0;
   private voiceRetryUsed = false;
@@ -413,6 +419,7 @@ export class ContinuousVoiceEngine {
   }): void {
     const prevBusy = this.chatBusy;
     this.chatBusy = ctx.chatBusy;
+    if (ctx.chatBusy || ctx.expectingConfirmation) this.presentedChoice = undefined;
     this.expectingConfirmation = ctx.expectingConfirmation;
     this.currentVoicePreview = ctx.expectingConfirmation && !ctx.chatBusy ? ctx.currentVoicePreview : undefined;
     if (this.presentedPreview !== this.currentVoicePreview) this.presentedPreview = undefined;
@@ -496,6 +503,7 @@ export class ContinuousVoiceEngine {
     const mySeq = this.sessionSeq;
     const newSessionId = `vs_${++this.sessionIdCounter}_${Date.now()}`;
     this.voiceSessionId = newSessionId;
+    this.presentedChoice = undefined;
     this.presentedPreview = undefined;
     this.voiceRetryUsed = false;
     this.activeVoiceRequestId = null;
@@ -552,6 +560,7 @@ export class ContinuousVoiceEngine {
   }
 
   private terminateSession(reason: "manual" | "inactivity"): void {
+    this.presentedChoice = undefined;
     const wasActive = this.snap.sessionActive || this.snap.state !== "idle";
     if (this.activeVoiceRequestId) this.interruptedRequestIds.add(this.activeVoiceRequestId);
     if (this.speakingRequestId) this.interruptedRequestIds.add(this.speakingRequestId);
@@ -651,6 +660,7 @@ export class ContinuousVoiceEngine {
   async toggleMute(): Promise<void> {
     if (!this.snap.sessionActive) return;
     if (!this.snap.muted) {
+      this.presentedChoice = undefined;
       this.presentedPreview = undefined;
       this.clearRelistenTimer();
       this.clearRecoveryTimer();
@@ -677,6 +687,7 @@ export class ContinuousVoiceEngine {
    * Stops TTS, cancels stale audio, measures interruption latency, and immediately resumes listening.
    */
   async interruptGenie(): Promise<void> {
+    this.presentedChoice = undefined;
     this.presentedPreview = undefined;
     const t0 = Date.now();
     if (this.activeVoiceRequestId) this.interruptedRequestIds.add(this.activeVoiceRequestId);
@@ -896,6 +907,7 @@ export class ContinuousVoiceEngine {
 
     this.transcribingLock = true;
     const presented = this.presentedPreview;
+    const choice = this.presentedChoice;
     this.clearElapsedTimer();
     this.clearInactivityTimer(false);
     // Clear any stale clarification / validation metadata from previous utterances before evaluating this clip
@@ -1009,7 +1021,9 @@ export class ContinuousVoiceEngine {
       );
       const belowConfidenceThreshold =
         typeof res.confidence === "number" && Number.isFinite(res.confidence) && res.confidence < this.lowConfidenceThreshold;
-      const uncertain = res.low_confidence || belowConfidenceThreshold || !text || (res.language ? !res.language.reliable : false);
+      const selected = voiceSelection(text);
+      const uncertainChoice = !!selected && (!Number.isFinite(res.confidence) || res.confidence < 0.9 || res.confidence > 1);
+      const uncertain = uncertainChoice || res.low_confidence || belowConfidenceThreshold || !text || (res.language ? !res.language.reliable : false);
       // Never block valid utterances solely for pre-submission quantity validation (Genie handles quantities conversationally)
       const blockingValidationReasons = (validation?.reasons ?? []).filter((r) => r !== "AMBIGUOUS_QUANTITY");
       const needsEntityOrIntentClarification = Boolean(
@@ -1069,7 +1083,10 @@ export class ContinuousVoiceEngine {
         confirmationHold: false,
         error: "",
       });
-      await this.submitTranscript(text, spokenApproval);
+      const readyChoice = autoSubmitEligible && choice && choice === this.presentedChoice && selected?.kind === choice.kind &&
+        !previewAtRequest && !this.expectingConfirmation && !this.snap.muted && this.snap.sessionActive &&
+        res.language?.reliable === true && validation?.status === "ready" && detectedLang === "en-IN" ? choice : undefined;
+      await this.submitTranscript(text, spokenApproval, readyChoice);
     } catch (e) {
       this.clearTranscribeTimeout();
       this.transcribingLock = false;
@@ -1094,11 +1111,12 @@ export class ContinuousVoiceEngine {
     }
   }
 
-  async submitTranscript(overrideText?: string, voicePreview?: VoicePreview | null): Promise<void> {
+  async submitTranscript(overrideText?: string, voicePreview?: VoicePreview | null, choice?: SpokenChoice): Promise<void> {
     const finalText = (overrideText ?? this.snap.transcript).trim();
     if (!finalText || this.submittingLock || this.chatBusy) return;
 
     this.submittingLock = true;
+    this.presentedChoice = undefined;
     this.presentedPreview = undefined;
     this.voiceRetryUsed = false;
     this.replyArrivedForTurn = false;
@@ -1131,6 +1149,7 @@ export class ContinuousVoiceEngine {
         voiceSessionId: sessionId,
         replyLanguage: this.snap.speechLang,
         voicePreview,
+        ...(choice ? { choice } : {}),
       });
       this.update({
         transcript: "",
@@ -1161,6 +1180,7 @@ export class ContinuousVoiceEngine {
   }
 
   stopSpeaking(action?: "cancel-order"): void {
+    this.presentedChoice = undefined;
     // The manual card response stays silent, so it has no speech-end callback
     // to restart the microphone. Preserve only an existing voice reply cycle.
     const resume = action === "cancel-order" && this.snap.sessionActive && !this.snap.muted &&
@@ -1186,7 +1206,7 @@ export class ContinuousVoiceEngine {
    * Speaks a response ONLY when an active Voice Assistant session is live.
    * Never speaks when the Voice Assistant is inactive.
    */
-  speakText(text: string, requestId?: string, preview?: VoicePreview): void {
+  speakText(text: string, requestId?: string, preview?: VoicePreview, choice?: SpokenChoice): void {
     if (!this.snap.sessionActive || !this.voiceSessionId) return;
     const mySeq = this.sessionSeq;
     // Physically stop microphone capture BEFORE starting TTS playback to prevent acoustic feedback loops
@@ -1219,6 +1239,12 @@ export class ContinuousVoiceEngine {
       },
       onEnd: (completed = true) => {
         if (mySeq !== this.sessionSeq) return;
+        // Never arm a choice on interrupted, truncated, muted or failed playback.
+        if (completed && choice && !preview && requestId === this.activeVoiceRequestId &&
+            this.snap.sessionActive && !this.snap.muted && !this.chatBusy && !this.expectingConfirmation &&
+            formatSpokenText(text, 420, this.snap.speechLang) === formatSpokenText(text, Infinity, this.snap.speechLang)) {
+          this.presentedChoice = choice;
+        }
         if (completed && preview && preview === this.currentVoicePreview &&
             requestId === this.activeVoiceRequestId && !this.snap.muted && !this.chatBusy) {
           this.presentedPreview = preview;
@@ -1303,7 +1329,7 @@ export class ContinuousVoiceEngine {
       this.snap.state !== "recording" &&
       this.snap.state !== "transcribing"
     ) {
-      this.speakText(reply.text, reply.requestId, reply.preview);
+      this.speakText(reply.text, reply.requestId, reply.preview, reply.choice);
       return;
     }
 

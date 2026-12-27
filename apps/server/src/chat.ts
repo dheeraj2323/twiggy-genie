@@ -11,10 +11,14 @@ const input = z.strictObject({
   request_id: z.string().trim().min(1).max(120).optional(),
   channel: z.enum(["web_text", "composer_dictation"]).optional(),
   reply_language: z.enum(["en-IN", "hi-IN", "kn-IN", "te-IN"]).optional(),
+  voice_choice_ref: z.uuid().optional(),
   // Missing for manual input. Null means automatic speech with no approved preview.
   voice_preview_turn: z.number().int().positive().nullable().optional(),
 }).refine(v => v.voice_preview_turn == null || Boolean(v.conversation_id), {
   message: "A spoken confirmation needs its original conversation.",
+}).refine(v => !v.voice_choice_ref || (v.conversation_id && v.channel === "web_text" &&
+    v.voice_preview_turn === null && v.reply_language === "en-IN"), {
+  message: "A spoken choice needs its original voice conversation.",
 });
 
 const endSessionBodySchema = z
@@ -42,7 +46,7 @@ export function registerChat(
   });
 
   app.post("/api/chat", limit(30), async (req, reply) => {
-    const { message, conversation_id, request_id, channel, voice_preview_turn, reply_language } = input.parse(req.body);
+    const { message, conversation_id, request_id, channel, voice_preview_turn, voice_choice_ref, reply_language } = input.parse(req.body);
     reply.hijack();
     const res = reply.raw;
     let started = false;
@@ -66,6 +70,7 @@ export function registerChat(
         origin: "text",
         channel: channel ?? "web_text",
         voicePreviewTurn: voice_preview_turn,
+        voiceChoiceRef: voice_choice_ref,
         replyLanguage: reply_language,
         text: message,
         emit: send,

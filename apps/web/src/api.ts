@@ -1,3 +1,5 @@
+import type { VoiceChoice } from "../../shared/voiceChoice.ts";
+
 export type Diet = "veg" | "jain" | "eggetarian" | "nonveg";
 export type VegType = "veg" | "egg" | "nonveg";
 export type DietProfileType = "fat_loss" | "muscle_building" | "weight_gain" | "custom";
@@ -636,7 +638,7 @@ export type Event =
   | ({ type: "tool" } & ToolEvent)
   | { type: "preview"; preview: Preview; big_order_step: boolean; preview_turn?: number }
   | { type: "order"; order: Order; offer_cancellation?: true }
-  | { type: "message"; text: string; short?: string }
+  | { type: "message"; text: string; short?: string; voice_choice?: VoiceChoice }
   | { type: "error"; code: string; message: string; recoverable?: boolean; can_retry?: boolean }
   | { type: "done"; provider?: string; model?: string; failover_used?: boolean; failover_notice?: string };
 
@@ -910,7 +912,7 @@ export async function chat(
   message: string,
   conversation_id: string | null,
   on: (e: Event) => void,
-  opts?: { request_id?: string; channel?: "web_text" | "composer_dictation"; voice_preview_turn?: number | null; reply_language?: Exclude<VoiceDetectedLanguage, "unknown"> },
+  opts?: { request_id?: string; channel?: "web_text" | "composer_dictation"; voice_preview_turn?: number | null; voice_choice_ref?: string; reply_language?: Exclude<VoiceDetectedLanguage, "unknown"> },
 ) {
   const controller = new AbortController();
   let timer: ReturnType<typeof setTimeout> | undefined;
@@ -926,6 +928,7 @@ export async function chat(
     ...(opts?.request_id ? { request_id: opts.request_id } : {}),
     ...(opts?.channel ? { channel: opts.channel } : {}),
     ...(opts?.reply_language ? { reply_language: opts.reply_language } : {}),
+    ...(opts?.voice_choice_ref ? { voice_choice_ref: opts.voice_choice_ref } : {}),
     ...(opts?.voice_preview_turn !== undefined ? { voice_preview_turn: opts.voice_preview_turn } : {}),
   });
   try {

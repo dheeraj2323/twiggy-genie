@@ -660,3 +660,47 @@ describe("Cancelling from a voice order card", () => {
     engine.dispose();
   });
 });
+
+describe("Voice-only cart and cancellation choices", () => {
+  for (const testCase of ["add", "cancel", "interrupted", "truncated", "translated", "low confidence", "unrelated", "wrong kind"]) {
+    it("binds only a reliable original command after playback — " + testCase, async () => {
+      vi.useFakeTimers();
+      const h = makeHarness();
+      const choice = { ref: "ref", kind: testCase === "add" ? "add" as const : "cancel" as const, conversationId: "conversation" };
+      const replies: VoiceSubmissionMeta[] = [];
+      const second = makeReadyTranscribe(testCase === "add" || testCase === "wrong kind" ? "Add option 1 to my cart." :
+        testCase === "translated" ? "Keep it" : testCase === "unrelated" ? "Yes." : "Confirm cancellation.");
+      if (testCase === "translated") second.english_text = "Confirm cancellation";
+      if (testCase === "low confidence") second.confidence = 0.84;
+      const engine = new ContinuousVoiceEngine({
+        recorder: h.recorder, speaker: h.speaker, relistenDelayMs: 250,
+        transcribeFn: async () => replies.length ? second : makeReadyTranscribe("Show options"),
+        onSubmitTranscript: async (_, m) => { replies.push(m); },
+      });
+      async function speak() {
+        h.setAmp(0.3);
+        await vi.advanceTimersByTimeAsync(250);
+        h.setAmp(0);
+        await vi.advanceTimersByTimeAsync(1600);
+      }
+      await engine.startSession();
+      await speak();
+      const [meta] = replies;
+      expect(meta.choice).toBeUndefined();
+      engine.handleAssistantReply({
+        id: 71, text: testCase === "truncated" ? "Order details. ".repeat(50) : "Please review these options.", origin: "voice",
+        requestId: meta.requestId, voiceSessionId: meta.voiceSessionId, choice,
+      });
+      if (testCase === "interrupted") h.utterances[0].onerror?.({ error: "interrupted" });
+      h.utterances[0].onend?.();
+      await vi.advanceTimersByTimeAsync(350);
+      await speak();
+      if (testCase === "low confidence") expect(replies).toHaveLength(1);
+      else {
+        expect(replies).toHaveLength(2);
+        expect(replies[1].choice).toBe(testCase === "add" || testCase === "cancel" ? choice : undefined);
+      }
+      engine.dispose();
+    });
+  }
+});

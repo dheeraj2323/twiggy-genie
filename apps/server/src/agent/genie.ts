@@ -18,6 +18,8 @@ import {
   hindiReply, hindiSimulated, hindiTracking, hindiUnknownOrder,
 } from "./hindiVoice.ts";
 import type { SupportedVoiceLanguage } from "../domain/voiceLanguage.ts";
+import type { VoiceChoice } from "../../../shared/voiceChoice.ts";
+import { resolveVoiceChoice, spokenCancellations, spokenOptions, type VoiceOffer } from "./voiceChoices.ts";
 import { cancellationPlan, reviewInstructions, shoppingCommand } from "./interactiveOrders.ts";
 import { relativeOrderIndex } from "./relativeOrder.ts";
 import { orderStatusScope, planStatus, statusLine } from "./orderStatus.ts";
@@ -52,7 +54,7 @@ export type GenieEvent =
   | { type: "preview"; preview: any; big_order_step: boolean; preview_turn: number }
   | { type: "order"; order: any; offer_cancellation?: true }
   /** `short` is the text without the order summary, for clients that draw the summary as a card. */
-  | { type: "message"; text: string; short?: string }
+  | { type: "message"; text: string; short?: string; voice_choice?: VoiceChoice }
   | { type: "error"; code: string; message: string; recoverable?: boolean; can_retry?: boolean }
   | {
       type: "done";
@@ -82,6 +84,7 @@ interface State {
   /** Authoritative allergy_revision for which an explicit server-controlled clarification interaction occurred in this conversation. */
   clarificationAuthorizedRevision?: number;
   pending?: Pending;
+  voiceOffer?: VoiceOffer;
   /** Private server-side reconciliation reference for an unverified placement attempt. Never authorizes placement or leaves the backend. */
   unverifiedPlacement?: { confirmation_id: string; turn: number };
   /** Active turn lease owner token used to fence stale workers from mutating or unlocking a newer turn. */
@@ -303,9 +306,10 @@ export function genieService(s: Services, provider: Provider, { interactive = fa
       };
     },
 
-    async chat(userId: string, conversationId: string | undefined, text: string, emit: (e: GenieEvent) => void, voicePreviewTurn?: number | null, replyLanguage?: SupportedVoiceLanguage) {
+    async chat(userId: string, conversationId: string | undefined, text: string, emit: (e: GenieEvent) => void, voicePreviewTurn?: number | null, replyLanguage?: SupportedVoiceLanguage, voiceChoiceRef?: string) {
       // Request-scoped reply preference only. Never replace the text used for authorization.
       const hi = replyLanguage === "hi-IN";
+      const englishVoice = interactive && voicePreviewTurn === null && replyLanguage === "en-IN";
       const id = await open(userId, conversationId);
       const leaseId = randomUUID();
       // Atomically acquire the conversation lease, advance durable turn identity, and consume any
@@ -334,13 +338,14 @@ export function genieService(s: Services, provider: Provider, { interactive = fa
           ...prev,
           turn: (prev.turn ?? 0) + 1,
           pending: undefined,
+          voiceOffer: undefined,
           lease_id: leaseId,
         };
         await c.query(
           "update conversations set busy_until=clock_timestamp()+interval '4 minutes', state=$2 where id=$1 and user_id=$3",
           [id, JSON.stringify(nextState), userId],
         );
-        return { st: nextState, capturedPending };
+        return { st: nextState, capturedPending, priorOffer: prev.voiceOffer };
       });
       emit({ type: "conversation", id });
       const st: State = admitted.st;
@@ -876,11 +881,13 @@ export function genieService(s: Services, provider: Provider, { interactive = fa
         emit({ type: "tool", name, args: hide(args), ok: r.ok, result: hide(r.result), latency_ms });
         return r;
       };
-      const say = (t: string, short?: string) => {
+      const say = (t: string, short?: string, offer?: VoiceOffer) => {
         if (messageEmitted) return;
         messageEmitted = true;
         added.push({ role: "assistant", text: t, toolCalls: [] });
-        emit({ type: "message", text: t, ...(short === undefined ? {} : { short }) });
+        if (offer) st.voiceOffer = offer;
+        emit({ type: "message", text: t, ...(short === undefined ? {} : { short }),
+          ...(offer ? { voice_choice: { ref: offer.ref, kind: offer.kind } } : {}) });
       };
       const showPreview = async (preview: any, intro = "", refresh = false) => {
         const nextPending: Pending = { confirmation_id: preview.confirmation_id, turn: st.turn, stage: "preview", preview };
@@ -964,7 +971,27 @@ export function genieService(s: Services, provider: Provider, { interactive = fa
 
         const pending = capturedPending;
         st.pending = undefined;
-        const customerIntent = analyzeOrderIntent(text);
+        // A voice selection is usable exactly once, on the next admitted turn.
+        // Bind the original words to a server-issued reference; never trust a
+        // client-supplied target, translated confirmation or an LLM guess.
+        const selection = englishVoice && !pending && !st.unverifiedPlacement
+          ? resolveVoiceChoice(text, voiceChoiceRef, admitted.priorOffer, st.turn, s.clock.now().getTime()) : null;
+        const selectionWords = /\b(?:add (?:the )?(?:option|first|second|third)|confirm (?:the )?cancellation)\b/i.test(text);
+        const previousCancellation = englishVoice && admitted.priorOffer?.kind === "cancel";
+        const respondingToReview = previousCancellation &&
+          /^(?:yes|no|ok|okay|confirm|keep|cancel it|don't|do not|never mind|nevermind)\b/i.test(text.trim());
+        if (interactive && !selection && (voiceChoiceRef || respondingToReview || (englishVoice && selectionWords))) {
+          if (!(await ownsLease())) return abortLeaseLost("Your conversation moved on before I could finish replying.");
+          if (previousCancellation && /^(?:no|keep my order|never ?mind)[.!]*$/i.test(text.trim())) {
+            say("I've left your order unchanged.");
+          } else say(previousCancellation || /cancellation/i.test(text)
+            ? "I haven't cancelled anything. Say “Cancel my order” to review the order again."
+            : "I couldn't match that to a current option. Please ask for the dishes again.");
+          return;
+        }
+        // Like clicking a single order card, a verified cancellation choice
+        // proposes its exact UUID to the unchanged authorization and receipt gates.
+        const customerIntent = analyzeOrderIntent(selection?.kind === "cancel" ? "Cancel order " + selection.id : text);
         const tracking = hi && customerIntent.cancelIntent === "none" ? hindiTracking(text) : null;
         const relative = typeof tracking === "number" ? tracking : relativeOrderIndex(text);
         const scope = relative === null && customerIntent.cancelIntent === "none"
@@ -1121,8 +1148,10 @@ export function genieService(s: Services, provider: Provider, { interactive = fa
           return;
         }
 
-        const cancellation = interactive && !st.unverifiedPlacement
-          ? await cancellationPlan(s.orders, userId, text, customerIntent, hi, MAX_TOOL_CALLS) : null;
+        const cancellation = selection?.kind === "cancel"
+          ? { kind: "propose" as const, orderId: selection.id }
+          : interactive && !st.unverifiedPlacement
+            ? await cancellationPlan(s.orders, userId, text, customerIntent, hi, MAX_TOOL_CALLS, englishVoice) : null;
         if (cancellation?.kind === "answer") {
           if (await ownsLease()) say(cancellation.text);
           else abortLeaseLost("Your conversation moved on before I could finish replying.");
@@ -1162,7 +1191,12 @@ export function genieService(s: Services, provider: Provider, { interactive = fa
             }
             if (verified.some(o => typeof o.minutes_remaining === "number")) lines.push(hi ? hindiSimulated : "Tracking times are simulated.");
             if (reviewing) lines[0] = reviewInstructions(verified, hi);
-            say(lines.join("\n"));
+            const spoken = englishVoice && reviewing && verified.length === plan.targets.length
+              ? spokenCancellations(verified, st.turn, s.clock.now().getTime()) : null;
+            if (spoken) {
+              // Preserve IDs in history for card restoration, but keep speech concise.
+              say(spoken.text + "\n" + verified.map(o => "Order ID: " + o.order_id).join("\n"), spoken.text, spoken.choice);
+            } else say(lines.join("\n"));
             for (const order of verified) emitOrderOnce(order, reviewing);
             return;
           }
@@ -1194,6 +1228,13 @@ export function genieService(s: Services, provider: Provider, { interactive = fa
           proposedRaw: unknown,
         ): Promise<{ ok: true; orderId: string } | { ok: false; code: string; message: string; blockedCode: string }> => {
           const proposed = typeof proposedRaw === "string" ? proposedRaw.trim().toLowerCase() : "";
+          // An inferred tool proposal must never bypass the spoken review.
+          if (englishVoice && selection?.kind !== "cancel") {
+            return {
+              ok: false, code: "CANCELLATION_NOT_AUTHORIZED", blockedCode: "CANCELLATION_NOT_AUTHORIZED",
+              message: "Nothing was cancelled. Ask the customer to say “Cancel my order” to review the order first.",
+            };
+          }
           if (customerIntent.cancelIntent === "retracted") {
             return {
               ok: false,
@@ -1587,10 +1628,12 @@ export function genieService(s: Services, provider: Provider, { interactive = fa
 
         // Feed a single deterministic proposal through the normal lease, intent,
         // tool, receipt and evidence checks. Never call the model to do it again.
-        const direct = cancellation?.kind === "propose"
-          ? { name: "cancel_order", args: { order_id: cancellation.orderId } }
-          : interactive && !st.unverifiedPlacement && customerIntent.cancelIntent === "none"
-            ? await shoppingCommand(text, vocab) : null;
+        const direct = selection?.kind === "add"
+          ? { name: "add_to_cart", args: { dish_id: selection.id, quantity: 1, mode: "add" } }
+          : cancellation?.kind === "propose"
+            ? { name: "cancel_order", args: { order_id: cancellation.orderId } }
+            : interactive && !st.unverifiedPlacement && customerIntent.cancelIntent === "none"
+              ? await shoppingCommand(text, vocab) : null;
         let proposed = false;
         const modelDeadline = performance.now() + TURN_MODEL_MS;
         for (;;) {
@@ -1744,6 +1787,25 @@ export function genieService(s: Services, provider: Provider, { interactive = fa
             if (!committedMutation && !(await ownsLease())) {
               abortLeaseLost("Your conversation moved on before I could finish replying.");
               return;
+            }
+            if (selection?.kind === "add") {
+              const item = lastCart?.items?.find((i: { dish_id: string }) => i.dish_id === selection.id);
+              if (mutationState.uncertain) say("I couldn't verify the update. Please check your cart before trying again.");
+              else if (item && lastCart.restaurant?.name && Number.isFinite(lastCart.total)) {
+                say("Your cart now has " + item.quantity + " × " + item.name + " from " + lastCart.restaurant.name +
+                  ". Cart total " + rupees(lastCart.total) + ". Say “Preview my order” to review it.");
+              } else if (lastErrorCode === "CART_RESTAURANT_CONFLICT") {
+                say("Your cart already contains food from another restaurant. Please review your cart first.");
+              } else say("I couldn't verify that addition. Please check your cart, availability and dietary limits.");
+              return;
+            }
+            if (englishVoice && direct?.name === "search_restaurants" && lastSearch && !preview &&
+                !recorded.allergy_unresolved && !untrackedDeclared.length) {
+              const spoken = spokenOptions(lastSearch, st.turn, s.clock.now().getTime());
+              if (spoken) {
+                say(spoken.text, undefined, spoken.choice);
+                return;
+              }
             }
             if (preview) {
               const menu = (await s.pool.query("select id,name,price,restaurant_id from dishes where id = any($1)", [preview.items.map((i: any) => i.dish_id)])).rows;
@@ -2028,7 +2090,7 @@ export function genieService(s: Services, provider: Provider, { interactive = fa
             }
             if (t.name === "search_restaurants" && r!.ok) { lastSearch = r!.result; if (r!.result.open_restaurants) openList = r!.result; if (r!.result.restaurant_name_not_found) nameUnclear = true; }
             if (t.name === "get_menu" && r!.ok) { lastMenu = r!.result; }
-            if (t.name === "view_cart" && r!.ok) { lastCart = r!.result; }
+            if ((t.name === "view_cart" || (selection?.kind === "add" && t.name === "add_to_cart")) && r!.ok) lastCart = r!.result;
             if (t.name === "preview_order") {
               preview = r!.ok ? r!.result : null;
               orderLedger.setPreview(preview);

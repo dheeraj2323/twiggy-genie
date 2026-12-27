@@ -198,3 +198,154 @@ it("matches omitted Combo and Special labels for review, but respects an explici
   expect(cancel).not.toHaveBeenCalled();
   expect(generate).not.toHaveBeenCalled();
 });
+
+const biryani = "Show me Hyderabadi chicken biryani under 400 rupees";
+function handsFree(userId: string) {
+  const { gateway, generate, events, emit } = offline();
+  let conversationId: string | undefined;
+  const ask = async (text: string, voiceChoiceRef?: string, voicePreviewTurn: number | null = null) => {
+    events.length = 0;
+    const result = await gateway.processTurn({ ...typed, userId, conversationId, text, emit,
+      voicePreviewTurn, voiceChoiceRef, replyLanguage: "en-IN" });
+    conversationId = result.conversationId;
+    expect(events.at(-1)?.type).toBe("done");
+    expect(events.some(e => e.type === "error")).toBe(false);
+    const choice = events.find(e => e.type === "message")?.voice_choice;
+    return { ...result, choice };
+  };
+  return { ask, generate, events };
+}
+
+it("completes the seven spoken turns, binds the actual first dish and cancels only after a separate approval", async () => {
+  const userId = await guest(), { ask, generate, events } = handsFree(userId);
+  const add = vi.spyOn(s.orders, "addToCart"), cancel = vi.spyOn(s.orders, "cancel");
+  const search = await ask(biryani);
+  expect(search.choice?.kind).toBe("add");
+  const first = events.find(e => e.type === "tool")!.result.restaurants[0].dishes[0];
+  expect(search.replyText).toContain("Option 1. " + first.name);
+  expect(add).not.toHaveBeenCalled();
+  await ask("Add option one to my cart.", search.choice!.ref);
+  expect((await s.orders.viewCart(userId)).items).toMatchObject([{ dish_id: first.dish_id, quantity: 1 }]);
+  expect(add).toHaveBeenCalledTimes(1);
+  await ask("Preview my order.");
+  const preview = events.find(e => e.type === "preview")!;
+  expect(await s.orders.listSnapshots(userId, 10)).toHaveLength(0);
+  const placed = await ask("Yes.", undefined, preview.preview_turn);
+  expect(placed.order.status).toBe("placed");
+  expect((await ask("Where is my order?")).order.order_id).toBe(placed.order.order_id);
+  const review = await ask("Cancel my order.");
+  expect(review.choice?.kind).toBe("cancel");
+  expect(review.replyText).toContain("Confirm cancellation");
+  expect(cancel).not.toHaveBeenCalled();
+  const result = await ask("Confirm cancellation.", review.choice!.ref);
+  expect(result.order).toMatchObject({ order_id: placed.order.order_id, status: "cancelled" });
+  await ask("Confirm cancellation", review.choice!.ref);
+  expect(cancel).toHaveBeenCalledTimes(1);
+  expect(generate).not.toHaveBeenCalled();
+});
+
+it("addresses option two once, rejects a stale replay and keeps a foreign restaurant cart intact", async () => {
+  const userId = await guest(), { ask, events } = handsFree(userId);
+  const search = await ask(biryani);
+  const dish = events.find(e => e.type === "tool")!.result.restaurants[1].dishes[0];
+  await ask("Please add the second option", search.choice!.ref);
+  await ask("Add option 2", search.choice!.ref);
+  const next = await ask(biryani);
+  await ask("Add option 1 to my cart", next.choice!.ref);
+  expect((await s.orders.viewCart(userId)).items).toMatchObject([{ dish_id: dish.dish_id, quantity: 1 }]);
+});
+
+it("rejects missing, unrelated, superseded, expired and cross-conversation dish selections", async () => {
+  const userId = await guest(), { ask, generate } = handsFree(userId);
+  const add = vi.spyOn(s.orders, "addToCart");
+  const a = await ask(biryani);
+  await handsFree(userId).ask("Add option 1", a.choice!.ref);
+  await handsFree(await guest()).ask("Add option 1", a.choice!.ref);
+  await ask("Add option one to my cart");
+  const b = await ask(biryani);
+  await ask("Add option two", a.choice!.ref);
+  await ask("Add option two", b.choice!.ref);
+  const c = await ask(biryani);
+  clock.advanceMinutes(3);
+  await ask("Add option one", c.choice!.ref);
+  for (const text of ["Add option four", "Don't add option two", "Add option 2 or 3", "Add option one, actually no", "Add option 1?"]) {
+    await ask(text, (await ask(biryani)).choice!.ref);
+  }
+  expect(add).not.toHaveBeenCalled();
+  expect(generate).not.toHaveBeenCalled();
+});
+
+it("never treats a checkout yes, a correction, a question or an unbound confirmation as cancellation", async () => {
+  const userId = await guest(), { ask, generate } = handsFree(userId);
+  const a = await place(userId, "D1877"), cancel = vi.spyOn(s.orders, "cancel");
+  for (const text of ["Yes", "No.", "Keep my order", "Confirm cancellation?", "Confirm cancellation of order two",
+    "Don't confirm cancellation", "Confirm cancellation, actually no", "Confirm cancellation and place my order"]) {
+    const review = await ask("Cancel my order");
+    expect(review.choice?.kind).toBe("cancel");
+    await ask(text);
+    await ask("Confirm cancellation", review.choice!.ref);
+  }
+  await ask("Cancel my order");
+  await ask("Confirm cancellation");
+  const last = await ask("Cancel my order");
+  clock.advanceMinutes(3);
+  await ask("Confirm cancellation", last.choice!.ref);
+  expect(cancel).not.toHaveBeenCalled();
+  expect((await s.orders.track(userId, a.order_id)).status).not.toBe("cancelled");
+  expect(generate).not.toHaveBeenCalled();
+});
+
+it("requires a number when reviewing two distinct orders and never selects by recency alone", async () => {
+  const userId = await guest(), { ask, events } = handsFree(userId);
+  await place(userId, "D1877");
+  await place(userId, "D1878");
+  const cancel = vi.spyOn(s.orders, "cancel");
+  await ask("Confirm cancellation", (await ask("Cancel my order")).choice!.ref);
+  expect(cancel).not.toHaveBeenCalled();
+  const review = await ask(named);
+  const [first, second] = events.filter(e => e.type === "order");
+  const result = await ask("Confirm cancellation of order two.", review.choice!.ref);
+  expect(result.order).toMatchObject({ order_id: second.order.order_id, status: "cancelled" });
+  expect((await s.orders.track(userId, first.order.order_id)).can_cancel).toBe(true);
+  expect(cancel).toHaveBeenCalledTimes(1);
+});
+
+it("does not offer an indistinguishable duplicate order or accept a choice from another voice conversation", async () => {
+  const userId = await guest(), { ask } = handsFree(userId);
+  await place(userId, "D1877");
+  const cancel = vi.spyOn(s.orders, "cancel");
+  const review = await ask(named);
+  await handsFree(userId).ask("Confirm cancellation", review.choice!.ref);
+  await place(userId, "D1877");
+  expect((await ask(named)).choice).toBeUndefined();
+  await ask("Confirm cancellation", review.choice!.ref);
+  expect(cancel).not.toHaveBeenCalled();
+});
+
+it("reviews an explicit spoken order ID and checks eligibility again when the customer responds", async () => {
+  const userId = await guest(), { ask } = handsFree(userId);
+  const a = await place(userId, "D1877");
+  clock.advanceMinutes(2);
+  const review = await ask("Cancel order " + a.order_id);
+  expect(review.choice?.kind).toBe("cancel");
+  expect((await s.orders.track(userId, a.order_id)).can_cancel).toBe(true);
+  clock.advanceMinutes(1);
+  await ask("Confirm cancellation.", review.choice!.ref);
+  expect((await s.orders.track(userId, a.order_id)).status).not.toBe("cancelled");
+});
+
+it("finds an active order among more than twenty past orders without cancelling on the first turn", async () => {
+  const userId = await guest(), { ask } = handsFree(userId);
+  for (let i = 0; i < 20; ++i) {
+    const previous = await place(userId, "D1877");
+    await s.orders.cancel(userId, previous.order_id);
+  }
+  clock.advanceMinutes(1);
+  const current = await place(userId, "D1877");
+  const review = await ask("Cancel my order");
+  expect(review.order.order_id).toBe(current.order_id);
+  expect(review.choice?.kind).toBe("cancel");
+  expect((await s.orders.track(userId, current.order_id)).can_cancel).toBe(true);
+  const result = await ask("Confirm cancellation", review.choice!.ref);
+  expect(result.order).toMatchObject({ status: "cancelled", order_id: current.order_id });
+});

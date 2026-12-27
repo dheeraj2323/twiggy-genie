@@ -22,7 +22,7 @@ export function reviewInstructions(cards: VerifiedOrderView[], hi: boolean): str
 // A dish and restaurant are search terms, never authority to cancel. Only the
 // existing authorization gate and transactional tool can accept a proposal.
 export async function cancellationPlan(
-  orders: Orders, userId: string, input: string, intent: CustomerOrderIntent, hi: boolean, limit: number,
+  orders: Orders, userId: string, input: string, intent: CustomerOrderIntent, hi: boolean, limit: number, requireReview = false,
 ): Promise<Selection | null> {
   const text = normalize(input).replace(/[.!?।]+$/, "");
   const answer = (en: string, hindi: string): Selection => ({ kind: "answer", text: hi ? hindi : en });
@@ -36,7 +36,9 @@ export async function cancellationPlan(
     !intent.cancelTemporalQualifier && !intent.excludedOrderIds.length && !intent.cancelInvalidRefs.length;
   if (authorized && intent.cancelTargetMode === "explicit" && intent.cancelExplicitIds.length === 1) {
     const orderId = intent.cancelExplicitIds[0];
-    if (q === "cancel order " + orderId || q === "cancel my order " + orderId) return { kind: "propose", orderId };
+    if (q === "cancel order " + orderId || q === "cancel my order " + orderId) {
+      return requireReview ? { kind: "review", targets: [orderId] } : { kind: "propose", orderId };
+    }
   }
   const plain = authorized && intent.cancelTargetMode === "unqualified" && q === "cancel my order";
   const named = intent.cancelIntent === "ambiguous" && intent.cancelTargetMode === "unresolved" &&
@@ -45,11 +47,20 @@ export async function cancellationPlan(
   const hindiReview = hi && /^(?:कृपया )?(?:मेरा |मेरे )?(?:ऑर्डर|आर्डर) (?:रद्द|कैंसिल) (?:करो|करना है|कर दो|कर दीजिए|करें)$/.test(text);
   if (!plain && !named && !hindiReview) return null;
   const snapshots = await orders.listSnapshots(userId, 21);
+  if (plain && requireReview && snapshots.length > 20) {
+    // Many completed demo orders must not hide a verifiable active set.
+    // Never narrow a review to just the newest order or a partial list.
+    const { active } = await orders.statusTargets(userId);
+    if (active.length && active.every(id => snapshots.slice(0, 20).some(o => o.order_id === id))) {
+      const targets = snapshots.slice(0, 20).filter(o => active.includes(o.order_id) && canCancel(o));
+      if (targets.length && targets.length <= limit) return { kind: "review", targets: targets.map(o => o.order_id) };
+    }
+  }
   if (!named && snapshots.length > 20) {
     return answer("Please choose the exact order in Order Tracking or send its full order ID. Nothing was cancelled.",
       "कृपया अपनी सूची से सही ऑर्डर चुनें या उसकी पूरी संख्या भेजें। कोई ऑर्डर रद्द नहीं हुआ।");
   }
-  if (plain && snapshots.length === 1 && canCancel(snapshots[0])) return { kind: "propose", orderId: snapshots[0].order_id };
+  if (plain && !requireReview && snapshots.length === 1 && canCancel(snapshots[0])) return { kind: "propose", orderId: snapshots[0].order_id };
   const matches = (view: { restaurant?: { name?: string } | null; items?: { name: string }[] }) =>
     !named || (normalize(view.restaurant?.name ?? "") === named[2] && view.items?.some(item => {
       const name = normalize(item.name);
